@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/detailyang/gvc/internal/dvc"
@@ -23,19 +22,15 @@ func newPrompter() *prompter {
 }
 
 // stdinIsTTY reports whether stdin is an interactive terminal. os.ModeCharDevice
-// alone is not enough: /dev/null is also a character device, so scripts with
-// stdin redirected to /dev/null would be mistaken for a terminal. We resolve
-// the fd symlink (Linux /proc, macOS /dev/fd) and reject /dev/null.
+// alone is not enough: /dev/null is also a character device on Linux and macOS.
+// os.SameFile against os.DevNull rejects /dev/null reliably on both platforms.
 func stdinIsTTY() bool {
 	st, err := os.Stdin.Stat()
 	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
 		return false
 	}
-	fd := strconv.Itoa(int(os.Stdin.Fd()))
-	for _, link := range []string{"/dev/fd/" + fd, "/proc/self/fd/" + fd} {
-		if target, err := os.Readlink(link); err == nil {
-			return target != os.DevNull
-		}
+	if nullStat, err := os.Stat(os.DevNull); err == nil && os.SameFile(st, nullStat) {
+		return false
 	}
 	return true
 }

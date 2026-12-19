@@ -22,15 +22,20 @@ func IsCI() bool {
 
 // IsInteractiveTTY reports whether stdin is connected to an interactive terminal
 // and we are not in a CI / non-interactive environment.
+// os.ModeCharDevice alone is not enough because /dev/null is also a character device
+// on both Linux and macOS; os.SameFile against os.DevNull rejects it reliably.
 func IsInteractiveTTY() bool {
 	if IsCI() {
 		return false
 	}
 	st, err := os.Stdin.Stat()
-	if err != nil {
+	if err != nil || (st.Mode()&os.ModeCharDevice) == 0 {
 		return false
 	}
-	return (st.Mode() & os.ModeCharDevice) != 0
+	if nullStat, err := os.Stat(os.DevNull); err == nil && os.SameFile(st, nullStat) {
+		return false
+	}
+	return true
 }
 
 // PromptPassword reads a secret from the terminal with echo disabled (pure stdlib).
