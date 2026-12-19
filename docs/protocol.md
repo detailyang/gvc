@@ -46,10 +46,8 @@ outs:
 Configuration files are merged in ascending precedence order:
 
 1. `~/.config/gvc/config` (user global)
-2. `.dvc/config` (repository shared)
-3. `.gvc/config` (repository shared, optional)
-4. `.dvc/config.local` (machine-local, gitignored)
-5. `.gvc/config.local` (machine-local, gitignored)
+2. `.gvc/config` (repository shared)
+3. `.gvc/config.local` (machine-local, gitignored)
 
 ### 1.5 Local Remotes (`local://`, `file://`, plain paths)
 
@@ -95,7 +93,7 @@ Any of the following three shapes is accepted:
 
 ```json
 {
-  "access_token": "ya29....",
+  "access_token": "example-access-token",
   "expires_at": "2026-12-19T12:00:00Z"
 }
 ```

@@ -38,13 +38,13 @@ func (s *Store) SetType(spec string) {
 }
 
 // Open opens (or prepares) the cache directory for repoRoot.
-// Precedence: explicit cacheDir > GVC_CACHE_DIR > <repoRoot>/.dvc/cache.
+// Precedence: explicit cacheDir > GVC_CACHE_DIR > <repoRoot>/.gvc/cache.
 func Open(repoRoot, cacheDir string) *Store {
 	if cacheDir == "" {
 		cacheDir = strings.TrimSpace(os.Getenv("GVC_CACHE_DIR"))
 	}
 	if cacheDir == "" {
-		cacheDir = filepath.Join(repoRoot, ".dvc", "cache")
+		cacheDir = filepath.Join(repoRoot, ".gvc", "cache")
 	} else if !filepath.IsAbs(cacheDir) && repoRoot != "" {
 		cacheDir = filepath.Join(repoRoot, cacheDir)
 	}

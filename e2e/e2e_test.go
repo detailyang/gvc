@@ -48,12 +48,20 @@ type cmdResult struct {
 	err    error
 }
 
-func hermeticEnv() []string {
+func hermeticEnv(overrides []string) []string {
 	dropExact := map[string]bool{
 		"GVC_CACHE_TYPE": true, "GVC_CACHE_DIR": true,
 		"GVC_PROXY": true, "DVC_PROXY": true,
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true,
 		"http_proxy": true, "https_proxy": true, "all_proxy": true,
+		"CI": true, "GITHUB_ACTIONS": true, "GITLAB_CI": true,
+		"BUILDKITE": true, "JENKINS_URL": true, "CIRCLECI": true,
+	}
+	overrideKeys := make(map[string]bool, len(overrides))
+	for _, kv := range overrides {
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			overrideKeys[kv[:i]] = true
+		}
 	}
 	var env []string
 	for _, kv := range os.Environ() {
@@ -61,12 +69,12 @@ func hermeticEnv() []string {
 		if i := strings.IndexByte(kv, '='); i >= 0 {
 			name = kv[:i]
 		}
-		if dropExact[name] || strings.HasPrefix(name, "AWS_") || strings.HasPrefix(name, "GVC_") || strings.HasPrefix(name, "DVC_") {
+		if dropExact[name] || overrideKeys[name] || strings.HasPrefix(name, "AWS_") || strings.HasPrefix(name, "GVC_") || strings.HasPrefix(name, "DVC_") {
 			continue
 		}
 		env = append(env, kv)
 	}
-	return env
+	return append(env, overrides...)
 }
 
 func runGVC(t *testing.T, dir string, env []string, args ...string) cmdResult {
@@ -83,7 +91,7 @@ func runCommand(t *testing.T, dir string, env []string, stdin io.Reader, args ..
 	t.Helper()
 	cmd := exec.Command(gvcBin, args...)
 	cmd.Dir = dir
-	cmd.Env = append(hermeticEnv(), env...)
+	cmd.Env = hermeticEnv(env)
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
@@ -197,7 +205,7 @@ func listFiles(t *testing.T, base string) []string {
 }
 
 func cacheObjectPath(repo, hash string) string {
-	return filepath.Join(repo, ".dvc", "cache", "files", "md5", hash[:2], hash[2:])
+	return filepath.Join(repo, ".gvc", "cache", "files", "md5", hash[:2], hash[2:])
 }
 
 // --- local remote: full data lifecycle ---
@@ -223,13 +231,13 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 
 	// init with a flag after the positional remote path.
 	mustOK(t, runGVC(t, repo, nil, "init", remoteDir, "--name", "store"), "init local remote")
-	cfgRaw, err := os.ReadFile(filepath.Join(repo, ".dvc", "config"))
+	cfgRaw, err := os.ReadFile(filepath.Join(repo, ".gvc", "config"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := string(cfgRaw)
 	for _, want := range []string{"[core]", "remote = store", `['remote "store"']`, "url = " + remoteDir} {
-		mustContain(t, cfg, want, ".dvc/config")
+		mustContain(t, cfg, want, ".gvc/config")
 	}
 
 	// add with flags after positional args.
@@ -252,12 +260,12 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 		t.Fatalf(".gitignore = %q, want /data", got)
 	}
 
-	cacheFiles := listFiles(t, filepath.Join(repo, ".dvc", "cache", "files", "md5"))
+	cacheFiles := listFiles(t, filepath.Join(repo, ".gvc", "cache", "files", "md5"))
 	if len(cacheFiles) != 3 {
 		t.Fatalf("cache has %d objects, want 3 (2 files + manifest): %v", len(cacheFiles), cacheFiles)
 	}
 	for _, rel := range cacheFiles {
-		st, err := os.Stat(filepath.Join(repo, ".dvc", "cache", "files", "md5", rel))
+		st, err := os.Stat(filepath.Join(repo, ".gvc", "cache", "files", "md5", rel))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -343,7 +351,7 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 	}
 
 	// Brand-new machine: wipe cache and workspace, pull everything from remote.
-	if err := os.RemoveAll(filepath.Join(repo, ".dvc", "cache")); err != nil {
+	if err := os.RemoveAll(filepath.Join(repo, ".gvc", "cache")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
@@ -415,7 +423,7 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustOK(t, runGVC(t, repo, nil, "remote", "add", "-d", "--local", "backup", backupDir), "remote add")
-	localCfg, err := os.ReadFile(filepath.Join(repo, ".dvc", "config.local"))
+	localCfg, err := os.ReadFile(filepath.Join(repo, ".gvc", "config.local"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,13 +447,13 @@ func TestE2EFlagPlacement(t *testing.T) {
 
 	// --name after the remote URL.
 	mustOK(t, runGVC(t, repo, nil, "init", "s3://bucket/prefix", "--name", "primary", "--endpoint-url", "http://127.0.0.1:1", "--region", "eu-west-1"), "init flags after positional")
-	cfgRaw, err := os.ReadFile(filepath.Join(repo, ".dvc", "config"))
+	cfgRaw, err := os.ReadFile(filepath.Join(repo, ".gvc", "config"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := string(cfgRaw)
 	for _, want := range []string{`['remote "primary"']`, "url = s3://bucket/prefix", "endpointurl = http://127.0.0.1:1", "region = eu-west-1"} {
-		mustContain(t, cfg, want, ".dvc/config")
+		mustContain(t, cfg, want, ".gvc/config")
 	}
 
 	// config file can be pointed to local remote too; verify init rejects junk.
@@ -488,7 +496,7 @@ func TestE2EAddGuards(t *testing.T) {
 	writeFile(t, filepath.Join(outside, "x.txt"), []byte("x"))
 	mustFail(t, runGVC(t, repo, nil, "add", outside), "add outside", "outside")
 
-	mustFail(t, runGVC(t, repo, nil, "add", filepath.Join(repo, ".dvc", "config")), "add .dvc metadata", "metadata")
+	mustFail(t, runGVC(t, repo, nil, "add", filepath.Join(repo, ".gvc", "config")), "add .dvc metadata", "metadata")
 
 	// Adding a subtree that contains .git/.dvc only records the real file.
 	addRes := mustOK(t, runGVC(t, repo, nil, "add", "data"), "add data")
@@ -772,7 +780,7 @@ func TestE2ES3RemoteRoundTrip(t *testing.T) {
 	// (previously silently dropped and requests went to real AWS).
 	mustOK(t, runGVC(t, repo, s3Env, "init", "s3://mybucket/prefix",
 		"--endpoint-url", srv.URL, "--region", "us-east-1", "--name", "origin"), "init s3")
-	cfgRaw, err := os.ReadFile(filepath.Join(repo, ".dvc", "config"))
+	cfgRaw, err := os.ReadFile(filepath.Join(repo, ".gvc", "config"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -782,7 +790,7 @@ func TestE2ES3RemoteRoundTrip(t *testing.T) {
 		"endpointurl = " + srv.URL,
 		"region = us-east-1",
 	} {
-		mustContain(t, cfg, want, ".dvc/config")
+		mustContain(t, cfg, want, ".gvc/config")
 	}
 
 	mustOK(t, runGVC(t, repo, s3Env, "add", "data"), "add s3")
@@ -816,7 +824,7 @@ func TestE2ES3RemoteRoundTrip(t *testing.T) {
 	mustContain(t, listRes.stdout, "prefix/files/md5/", "list-url s3")
 
 	// Wipe local state and pull everything back.
-	if err := os.RemoveAll(filepath.Join(repo, ".dvc", "cache")); err != nil {
+	if err := os.RemoveAll(filepath.Join(repo, ".gvc", "cache")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
@@ -846,7 +854,7 @@ func TestE2EInteractiveInitPicksProvider(t *testing.T) {
 		"init", "-i"), "init -i gdrive")
 	mustContain(t, res.stdout, "Select storage provider", "init menu")
 	mustContain(t, res.stdout, "Next: gvc auth login gdrive", "init gdrive hint")
-	cfg := readFileString(t, filepath.Join(gd, ".dvc", "config"))
+	cfg := readFileString(t, filepath.Join(gd, ".gvc", "config"))
 	for _, want := range []string{"remote = assets", `['remote "assets"']`, "url = gdrive://FOLDER123"} {
 		mustContain(t, cfg, want, "gdrive config")
 	}
@@ -862,7 +870,7 @@ func TestE2EInteractiveInitPicksProvider(t *testing.T) {
 	if strings.Contains(res.stdout, "Select storage provider") {
 		t.Fatalf("--provider s3 must skip the provider menu, got:\n%s", res.stdout)
 	}
-	cfg = readFileString(t, filepath.Join(s3repo, ".dvc", "config"))
+	cfg = readFileString(t, filepath.Join(s3repo, ".gvc", "config"))
 	for _, want := range []string{
 		"remote = r2",
 		"url = s3://mybucket/assets",
@@ -878,7 +886,7 @@ func TestE2EInteractiveInitPicksProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustOK(t, runGVCIn(t, loc, nil, "store\nnas\n", "init", "--provider", "local"), "init --provider local")
-	cfg = readFileString(t, filepath.Join(loc, ".dvc", "config"))
+	cfg = readFileString(t, filepath.Join(loc, ".gvc", "config"))
 	for _, want := range []string{"remote = nas", "url = ./store"} {
 		mustContain(t, cfg, want, "local config")
 	}
@@ -889,7 +897,7 @@ func TestE2EInteractiveInitPicksProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustOK(t, runGVCIn(t, gid, nil, "FOLDER999\n\n", "init", "--provider", "gdrive"), "init --provider gdrive")
-	cfg = readFileString(t, filepath.Join(gid, ".dvc", "config"))
+	cfg = readFileString(t, filepath.Join(gid, ".gvc", "config"))
 	for _, want := range []string{"remote = origin", "url = gdrive://FOLDER999"} {
 		mustContain(t, cfg, want, "gdrive bare id config")
 	}
@@ -900,8 +908,8 @@ func TestE2EInteractiveInitPicksProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	res = mustOK(t, runGVCIn(t, skip, nil, "4\n", "init", "-i"), "init -i skip")
-	mustContain(t, res.stdout, "Initialized DVC-compatible gvc repository", "init skip output")
-	cfg = readFileString(t, filepath.Join(skip, ".dvc", "config"))
+	mustContain(t, res.stdout, "Initialized gvc repository", "init skip output")
+	cfg = readFileString(t, filepath.Join(skip, ".gvc", "config"))
 	if strings.Contains(cfg, "remote") {
 		t.Fatalf("skip must not write a remote, config:\n%s", cfg)
 	}
@@ -922,4 +930,207 @@ func TestE2ESealWithoutRemotePointsToInit(t *testing.T) {
 	res := runGVC(t, repo, nil, "auth", "seal", "--from-file", creds)
 	mustFail(t, res, "auth seal without remote", "no default remote configured")
 	mustContain(t, res.stdout+res.stderr, "gvc init", "auth seal without remote hint")
+}
+
+func TestE2ESealUnlockExportGrantAndCIFlow(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	homeA := filepath.Join(root, "home-a")
+	homeB := filepath.Join(root, "home-b")
+	homeCI := filepath.Join(root, "home-ci")
+	for _, d := range []string{repo, homeA, homeB, homeCI} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stub := newS3Stub()
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+
+	credsFile := filepath.Join(root, "s3-creds.json")
+	writeFile(t, credsFile, []byte(fmt.Sprintf(`{
+  "access_key_id": "SEAL_AK",
+  "secret_access_key": "SEAL_SK",
+  "endpoint_url": %q,
+  "region": "us-east-1"
+}`, srv.URL)))
+
+	payload := []byte("sealed-credentials-roundtrip-bytes")
+	writeFile(t, filepath.Join(repo, "model.bin"), payload)
+
+	// Machine A: init + seal with password (auto-caches key in homeA).
+	envA := []string{"HOME=" + homeA}
+	mustOK(t, runGVC(t, repo, envA, "init", "s3://sealed-bucket/assets", "--endpoint-url", srv.URL, "--region", "us-east-1"), "init")
+	sealRes := mustOK(t, runGVC(t, repo, envA, "auth", "seal", "--from-file", credsFile, "--password", "team-secret-2026"), "auth seal")
+	mustContain(t, sealRes.stdout, ".gvc/credentials.enc", "seal output")
+	mustContain(t, sealRes.stdout, "Cached unlock key locally", "seal caches key")
+
+	// Machine A: push works immediately with zero AWS_* env vars (unlocked from homeA cache).
+	mustOK(t, runGVC(t, repo, envA, "add", "model.bin"), "add")
+	pushRes := mustOK(t, runGVC(t, repo, envA, "push", "model.bin.dvc"), "push via sealed creds")
+	mustContain(t, pushRes.stdout, "1 object(s) pushed", "push via sealed creds")
+
+	// Machine A: export one-liner and raw password.
+	expRes := mustOK(t, runGVC(t, repo, envA, "auth", "export"), "auth export")
+	mustContain(t, expRes.stdout, "gvc auth unlock --key 'team-secret-2026'", "export unlock cmd")
+	mustContain(t, expRes.stdout, "GVC_PASSWORD='team-secret-2026'", "export CI env")
+	expRaw := mustOK(t, runGVC(t, repo, envA, "auth", "export", "--raw"), "auth export --raw")
+	if strings.TrimSpace(expRaw.stdout) != "team-secret-2026" {
+		t.Fatalf("auth export --raw = %q, want team-secret-2026", expRaw.stdout)
+	}
+
+	// Machine A: grant an additional CI master key without needing plaintext creds.
+	grantRes := mustOK(t, runGVC(t, repo, envA, "auth", "grant", "--generate-key", "--label", "github-ci"), "auth grant")
+	var ciKey string
+	for _, line := range strings.Split(grantRes.stdout, "\n") {
+		if s := strings.TrimSpace(line); strings.HasPrefix(s, "gvc-key-") {
+			ciKey = s
+		}
+	}
+	if ciKey == "" {
+		t.Fatalf("auth grant did not output gvc-key-...:\n%s", grantRes.stdout)
+	}
+	recRes := mustOK(t, runGVC(t, repo, envA, "auth", "recipients"), "auth recipients")
+	mustContain(t, recRes.stdout, "2 recipient(s)", "recipients count")
+	mustContain(t, recRes.stdout, "github-ci", "recipients label")
+
+	// Wipe local cache & workspace to simulate fresh machines.
+	if err := os.RemoveAll(filepath.Join(repo, ".gvc", "cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repo, "model.bin")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Blank CI runner without secret must fail fast (never hang).
+	mustFail(t, runGVC(t, repo, []string{"HOME=" + homeCI, "CI=true"}, "pull", "model.bin.dvc"), "CI pull without secret", "could not unlock")
+
+	// Blank CI runner with GVC_PASSWORD succeeds.
+	ciPull := mustOK(t, runGVC(t, repo, []string{"HOME=" + homeCI, "CI=true", "GVC_PASSWORD=team-secret-2026"}, "pull", "model.bin.dvc"), "CI pull with GVC_PASSWORD")
+	mustContain(t, ciPull.stdout, "1 object(s) fetched, 1 file(s) checked out", "CI pull output")
+	if got := md5File(t, filepath.Join(repo, "model.bin")); got != md5Bytes(payload) {
+		t.Fatalf("CI pulled md5 mismatch")
+	}
+
+	// Blank CI runner with granted GVC_KEY also succeeds.
+	ciCheck := mustOK(t, runGVC(t, repo, []string{"HOME=" + homeCI, "CI=true", "GVC_KEY=" + ciKey}, "check"), "CI check with GVC_KEY")
+	mustContain(t, ciCheck.stdout, "GVC_KEY", "CI check auth source")
+
+	// Blank Dev Machine B: unlock once, then pull with zero env vars.
+	if err := os.RemoveAll(filepath.Join(repo, ".gvc", "cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repo, "model.bin")); err != nil {
+		t.Fatal(err)
+	}
+	envB := []string{"HOME=" + homeB}
+	mustOK(t, runGVC(t, repo, envB, "auth", "unlock", "--password", "team-secret-2026"), "machine B unlock")
+	devPull := mustOK(t, runGVC(t, repo, envB, "pull", "model.bin.dvc"), "machine B cached pull")
+	mustContain(t, devPull.stdout, "1 object(s) fetched, 1 file(s) checked out", "machine B pull")
+	if got := md5File(t, filepath.Join(repo, "model.bin")); got != md5Bytes(payload) {
+		t.Fatalf("machine B pulled md5 mismatch")
+	}
+}
+
+func TestE2EAuthLoginLogoutAndCredentialHelper(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	home := filepath.Join(root, "home")
+	for _, d := range []string{repo, home} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stub := newS3Stub()
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+
+	env := []string{"HOME=" + home}
+	mustOK(t, runGVC(t, repo, env, "init", "s3://helper-bucket/data", "--endpoint-url", srv.URL, "--region", "us-east-1"), "init")
+
+	// 1. Login S3 -> status -> check -> logout -> check fails.
+	mustOK(t, runGVC(t, repo, env, "auth", "login", "s3",
+		"--access-key-id", "LOGIN_AK",
+		"--secret-access-key", "LOGIN_SK",
+		"--endpoint-url", srv.URL,
+		"--region", "us-east-1"), "auth login s3")
+	stRes := mustOK(t, runGVC(t, repo, env, "auth", "status"), "auth status")
+	mustContain(t, stRes.stdout, "s3://helper-bucket/data", "auth status remote")
+	mustOK(t, runGVC(t, repo, env, "check"), "check after login")
+	mustOK(t, runGVC(t, repo, env, "auth", "logout", "s3"), "auth logout s3")
+	mustFail(t, runGVC(t, repo, env, "check"), "check after logout", "no S3 credentials")
+
+	// 2. External credential_helper protocol v1 (verifies GVC_PROTOCOL_VERSION=1 and remote env vars).
+	helperScript := filepath.Join(root, "cred-helper.sh")
+	writeFile(t, helperScript, []byte(fmt.Sprintf(`#!/bin/sh
+set -e
+test "$GVC_PROTOCOL_VERSION" = "1"
+test "$GVC_REMOTE_SCHEME" = "s3"
+test "$GVC_REMOTE_NAME" = "origin"
+printf '{"access_key_id":"HELPER_AK","secret_access_key":"HELPER_SK","endpoint_url":"%s","region":"us-east-1"}
+'
+`, srv.URL)))
+	if err := os.Chmod(helperScript, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chk := mustOK(t, runGVC(t, repo, append(env, "GVC_CREDENTIAL_HELPER="+helperScript), "check"), "check via credential_helper")
+	mustContain(t, chk.stdout, "helper:", "check helper source")
+}
+
+func TestE2EWorktreeSharedCacheAndDoctor(t *testing.T) {
+	root := t.TempDir()
+	sharedCache := filepath.Join(root, "shared-cache")
+	remoteDir := filepath.Join(root, "remote")
+	wt1 := filepath.Join(root, "wt1")
+	wt2 := filepath.Join(root, "wt2")
+	for _, d := range []string{remoteDir, wt1, wt2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := []string{"GVC_CACHE_DIR=" + sharedCache}
+	mustOK(t, runGVC(t, wt1, env, "init", remoteDir), "init wt1")
+	writeFile(t, filepath.Join(wt1, "clip.bin"), []byte("shared-cache-bytes"))
+	mustOK(t, runGVC(t, wt1, env, "add", "clip.bin"), "add wt1")
+
+	// Copy only .gvc/config and clip.bin.dvc to wt2 (nothing pushed to remote).
+	mustOK(t, runGVC(t, wt2, env, "init", remoteDir), "init wt2")
+	writeFile(t, filepath.Join(wt2, "clip.bin.dvc"), []byte(readFileString(t, filepath.Join(wt1, "clip.bin.dvc"))))
+
+	// wt2 checks out directly from the shared GVC_CACHE_DIR without touching remote.
+	mustOK(t, runGVC(t, wt2, env, "checkout", "clip.bin.dvc"), "checkout wt2 from shared cache")
+	if got := readFileString(t, filepath.Join(wt2, "clip.bin")); got != "shared-cache-bytes" {
+		t.Fatalf("wt2 checkout content = %q, want shared-cache-bytes", got)
+	}
+
+	// doctor and version sanity checks.
+	doc := mustOK(t, runGVC(t, wt2, env, "doctor"), "doctor")
+	mustContain(t, doc.stdout, "cache dir: "+sharedCache, "doctor cache dir")
+	mustContain(t, doc.stdout, "default remote: origin -> "+remoteDir, "doctor remote")
+	ver := mustOK(t, runGVC(t, wt2, env, "version"), "version")
+	mustContain(t, ver.stdout, "gvc ", "version output")
+}
+
+func TestE2EProxyFailFastAndNoProxyBypass(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := newS3Stub()
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+
+	s3Env := []string{"AWS_ACCESS_KEY_ID=test", "AWS_SECRET_ACCESS_KEY=test"}
+	mustOK(t, runGVC(t, repo, s3Env, "init", "s3://proxy-bucket/data", "--endpoint-url", srv.URL, "--region", "us-east-1"), "init")
+
+	// Dead proxy must fail fast on pre-flight probe.
+	deadProxyEnv := append(s3Env, "HTTPS_PROXY=http://127.0.0.1:1")
+	mustFail(t, runGVC(t, repo, deadProxyEnv, "check"), "check with dead proxy", "proxy")
+
+	// --no-proxy bypasses the dead env proxy and reaches the local stub cleanly.
+	mustOK(t, runGVC(t, repo, deadProxyEnv, "--no-proxy", "check"), "check with --no-proxy")
 }

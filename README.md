@@ -2,7 +2,7 @@
 
 **gvc** is a fast, single-binary, zero-dependency Go implementation of the core asset versioning layer of [DVC](https://dvc.org/) — built as a drop-in replacement for teams who want versioned large files in Git without a Python runtime, virtualenv overhead, or per-machine OAuth ceremony.
 
-- **100% DVC 3.x storage protocol compatible**: Reads and writes standard `.dvc/config`, `.dvc` pointer files, `.dir` manifests (bit-for-bit identical MD5), and `files/md5/<2>/<30>` cache/remote layouts. Switch existing DVC repositories to `gvc` without re-uploading a single byte.
+- **100% DVC 3.x storage protocol compatible**: Uses `.gvc/` for repository config, local cache, and sealed credentials while keeping `.dvc` pointer files, `.dir` manifests (bit-for-bit identical MD5), and `files/md5/<2>/<30>` object storage layouts 100% compatible with DVC 3.x remotes.
 - **Zero external Go dependencies**: Built strictly on the Go standard library (pure-Go Google Drive v3 client, RS256 Service Account JWT signer, AWS Signature Version 4 S3 client, and DVC YAML/INI parsers). Compiles cleanly offline into a single static binary.
 - **Pluggable, vendor-neutral auth**: Supports standard environment variables, Google Service Accounts (`GOOGLE_APPLICATION_CREDENTIALS`), Google ADC, AWS shared credentials (`~/.aws/credentials`), and a Git-style external `credential_helper` protocol so any secret manager (1Password, Bitwarden, HashiCorp Vault, `pass`, AWS SSO, or a custom script) works out of the box.
 - **Focused remote backends**: First-class **Google Drive** (`gdrive://`, multipart + resumable uploads, Shared Drives), **S3-compatible object storage** (`s3://` for AWS S3, Cloudflare R2, MinIO), and **local directories** (`/mnt/nas/store`, `./store`, `file://`, `local://`) for NAS/offline storage.
@@ -99,7 +99,7 @@ Flags and targets may be interleaved in any order (`gvc push assets.dvc -j 8`, `
 gvc auth seal --from-file /path/to/gdrive-or-s3-creds.json
 # Prompts once to set a memorable repository password (no echo)
 # Writes .gvc/credentials.enc (safe to commit to Git) and caches the unlock key locally
-git add .dvc/config .gvc/credentials.enc && git commit -m "chore: add sealed gvc credentials"
+git add .gvc/config .gvc/credentials.enc && git commit -m "chore: add sealed gvc credentials"
 ```
 
 *(Prefer a random machine key for CI? Pass `--generate-key` to mint a `gvc-key-...` secret, or `--ssh ~/.ssh/id_ed25519.pub` if you want optional SSH auto-unlock.)*
@@ -143,7 +143,7 @@ Don't want to type a password? On an already-unlocked machine run `gvc auth expo
 
 ### External `credential_helper` Protocol (v1)
 
-Any command that prints a JSON credential object to `stdout` can be used as a `credential_helper` — either globally via `GVC_CREDENTIAL_HELPER` or per-remote in `.dvc/config` / `~/.config/gvc/config`:
+Any command that prints a JSON credential object to `stdout` can be used as a `credential_helper` — either globally via `GVC_CREDENTIAL_HELPER` or per-remote in `.gvc/config` / `~/.config/gvc/config`:
 
 ```ini
 ['remote "assets"']
@@ -168,7 +168,7 @@ See [docs/protocol.md](docs/protocol.md) for the exact JSON schemas and DVC 3.x 
 gvc [global flags] <command> [args...]
 
 Commands:
-  init [remote-url]          Initialize .dvc/ (gdrive://, Drive URL, s3://, or local directory)
+  init [remote-url]          Initialize .gvc/ (gdrive://, Drive URL, s3://, or local directory)
   add <path>...              Hash files/dirs into CAS cache and write .dvc pointers
   push [target.dvc...]       Upload tracked objects to remote (gdrive://, s3://, local)
   pull [target.dvc...]       Fetch objects from remote and checkout to workspace

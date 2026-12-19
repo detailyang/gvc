@@ -51,14 +51,14 @@ type RemoteConfig struct {
 	SecretAccessKey string
 	SessionToken    string
 
-	// GVC extensions (safe to commit in .dvc/config)
+	// GVC extensions (safe to commit in .gvc/config)
 	CredentialHelper string
 	Proxy            string
 
 	Extra map[string]string
 }
 
-// FindRepoRoot walks upward from start looking for .dvc, .gvc, or .git.
+// FindRepoRoot walks upward from start looking for .gvc or .git.
 func FindRepoRoot(start string) (string, error) {
 	abs, err := filepath.Abs(start)
 	if err != nil {
@@ -66,10 +66,8 @@ func FindRepoRoot(start string) (string, error) {
 	}
 	cur := abs
 	for {
-		for _, marker := range []string{".dvc", ".gvc"} {
-			if st, err := os.Stat(filepath.Join(cur, marker)); err == nil && st.IsDir() {
-				return cur, nil
-			}
+		if st, err := os.Stat(filepath.Join(cur, ".gvc")); err == nil && st.IsDir() {
+			return cur, nil
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -77,7 +75,7 @@ func FindRepoRoot(start string) (string, error) {
 		}
 		cur = parent
 	}
-	// Fallback to .git root if .dvc/.gvc not initialized yet.
+	// Fallback to .git root if .gvc is not initialized yet.
 	cur = abs
 	for {
 		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
@@ -89,12 +87,11 @@ func FindRepoRoot(start string) (string, error) {
 		}
 		cur = parent
 	}
-	return "", fmt.Errorf("not inside a dvc/gvc or git repository (started from %s)", start)
+	return "", fmt.Errorf("not inside a gvc or git repository (started from %s)", start)
 }
 
-// LoadConfig loads and merges global (~/.config/gvc/config), repo (.dvc/config,
-// .gvc/config), and local (.dvc/config.local, .gvc/config.local) configs in
-// ascending precedence order.
+// LoadConfig loads and merges global (~/.config/gvc/config), repo (.gvc/config),
+// and local (.gvc/config.local) configs in ascending precedence order.
 func LoadConfig(repoRoot string) (*Config, error) {
 	cfg := &Config{
 		RepoRoot: repoRoot,
@@ -107,9 +104,7 @@ func LoadConfig(repoRoot string) (*Config, error) {
 	}
 	if repoRoot != "" {
 		paths = append(paths,
-			filepath.Join(repoRoot, ".dvc", "config"),
 			filepath.Join(repoRoot, ".gvc", "config"),
-			filepath.Join(repoRoot, ".dvc", "config.local"),
 			filepath.Join(repoRoot, ".gvc", "config.local"),
 		)
 	}
@@ -298,7 +293,7 @@ func applyRemoteKey(r *RemoteConfig, key, val string) {
 	}
 }
 
-// WriteRemoteConfig writes or updates a remote entry in .dvc/config (or config.local).
+// WriteRemoteConfig writes or updates a remote entry in .gvc/config (or .gvc/config.local).
 func WriteRemoteConfig(configPath string, setDefault bool, r *RemoteConfig) error {
 	existing := ""
 	if data, err := os.ReadFile(configPath); err == nil {

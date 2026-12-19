@@ -98,7 +98,7 @@ func TestAddPushWipePullRoundTrip(t *testing.T) {
 	if err := os.RemoveAll(assetDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.RemoveAll(filepath.Join(repo, ".dvc", "cache")); err != nil {
+	if err := os.RemoveAll(eng.Cache.Root); err != nil {
 		t.Fatal(err)
 	}
 

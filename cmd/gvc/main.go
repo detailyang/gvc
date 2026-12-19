@@ -275,17 +275,17 @@ func cmdInit(gf globalFlags, args []string) error {
 	if err != nil {
 		return err
 	}
-	dvcDir := filepath.Join(dir, ".dvc")
-	if err := os.MkdirAll(dvcDir, 0o755); err != nil {
+	gvcDir := filepath.Join(dir, ".gvc")
+	if err := os.MkdirAll(gvcDir, 0o755); err != nil {
 		return err
 	}
-	gi := filepath.Join(dvcDir, ".gitignore")
+	gi := filepath.Join(gvcDir, ".gitignore")
 	if _, err := os.Stat(gi); errors.Is(err, os.ErrNotExist) {
 		if err := os.WriteFile(gi, []byte("/tmp\n/cache\n/config.local\n"), 0o644); err != nil {
 			return err
 		}
 	}
-	cfgPath := filepath.Join(dvcDir, "config")
+	cfgPath := filepath.Join(gvcDir, "config")
 	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
 		if err := os.WriteFile(cfgPath, []byte(""), 0o644); err != nil {
 			return err
@@ -334,7 +334,7 @@ func cmdInit(gf globalFlags, args []string) error {
 			return err
 		}
 		if !gf.quiet {
-			fmt.Printf("Initialized gvc repository in %s with default remote %s -> %s\n", dvcDir, rc.Name, rc.URL)
+			fmt.Printf("Initialized gvc repository in %s with default remote %s -> %s\n", gvcDir, rc.Name, rc.URL)
 			if prompted {
 				printInitNextSteps(rc)
 			}
@@ -343,7 +343,7 @@ func cmdInit(gf globalFlags, args []string) error {
 	}
 
 	if !gf.quiet {
-		fmt.Printf("Initialized DVC-compatible gvc repository in %s\n", dvcDir)
+		fmt.Printf("Initialized gvc repository in %s\n", gvcDir)
 	}
 	return nil
 }
@@ -572,7 +572,7 @@ func cmdAuthSeal(gf globalFlags, args []string) error {
 	if generatedKey != "" {
 		fmt.Printf("\nCI Master Key (save this once in your CI secrets as GVC_KEY):\n  %s\n\nCommit %s to Git. In CI, set GVC_KEY and run `gvc pull`.\n", generatedKey, rel)
 	} else if usedPassword {
-		fmt.Printf("\nNext steps:\n  git add .dvc/config %s && git commit -m \"chore: add sealed gvc credentials\"\n  New machine: git clone ... && gvc pull   (prompts once, cached thereafter)\n  CI:          set GVC_PASSWORD and run `gvc pull`\n", rel)
+		fmt.Printf("\nNext steps:\n  git add .gvc/config %s && git commit -m \"chore: add sealed gvc credentials\"\n  New machine: git clone ... && gvc pull   (prompts once, cached thereafter)\n  CI:          set GVC_PASSWORD and run `gvc pull`\n", rel)
 	}
 	return nil
 }
@@ -1328,7 +1328,7 @@ func cmdRemote(gf globalFlags, args []string) error {
 	case "add":
 		fs := flag.NewFlagSet("remote add", flag.ContinueOnError)
 		def := fs.Bool("d", false, "set as default remote")
-		local := fs.Bool("local", false, "write to .dvc/config.local")
+		local := fs.Bool("local", false, "write to .gvc/config.local")
 		endpoint := fs.String("endpoint-url", "", "custom S3/R2 endpoint URL")
 		region := fs.String("region", "", "S3/R2 region")
 		credHelper := fs.String("credential-helper", "", "external command outputting credentials JSON to stdout")
@@ -1348,9 +1348,9 @@ func cmdRemote(gf globalFlags, args []string) error {
 		if !supportedRemoteURL(rc.URL) {
 			return fmt.Errorf("unsupported remote URL %q (expected gdrive://<folder_id>, s3://<bucket>, or a local directory path)", fs.Arg(1))
 		}
-		cfgFile := filepath.Join(eng.RepoRoot, ".dvc", "config")
+		cfgFile := filepath.Join(eng.RepoRoot, ".gvc", "config")
 		if *local {
-			cfgFile = filepath.Join(eng.RepoRoot, ".dvc", "config.local")
+			cfgFile = filepath.Join(eng.RepoRoot, ".gvc", "config.local")
 		}
 		return dvc.WriteRemoteConfig(cfgFile, *def, rc)
 	default:
@@ -1387,7 +1387,7 @@ Usage:
   gvc [global flags] <command> [args...]
 
 Commands:
-  init [options] [remote-url]  Initialize .dvc/ (gdrive://, Drive URL, s3://, or local directory)
+  init [options] [remote-url]  Initialize .gvc/ (gdrive://, Drive URL, s3://, or local directory)
                              without a URL on a TTY (or with -i / --provider <gdrive|s3|local|none>)
                              it prompts for the storage provider and remote details
   auth <cmd>                 Manage auth: seal, unlock, export, grant, recipients, login, status, logout

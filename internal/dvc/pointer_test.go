@@ -54,9 +54,9 @@ func TestPointerRoundTrip(t *testing.T) {
 	}
 }
 
-func TestLoadConfigMergesDVCAndLocal(t *testing.T) {
+func TestLoadConfigMergesGVCAndLocal(t *testing.T) {
 	dir := t.TempDir()
-	dvcDir := filepath.Join(dir, ".dvc")
+	dvcDir := filepath.Join(dir, ".gvc")
 	if err := os.MkdirAll(dvcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

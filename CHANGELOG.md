@@ -8,9 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Pure-Go, zero-dependency implementation of the DVC 3.x storage protocol (`.dvc` pointers, `.dir` manifests, `files/md5/<2>/<30>` CAS cache & remote layout, `.dvc/config` INI parser).
-- Google Drive (`gdrive://`) API v3 backend with multipart and resumable uploads, Shared Drive support, and automatic retry/backoff.
-- S3-compatible (`s3://`) backend with pure-Go AWS Signature Version 4 signing and multipart uploads (AWS S3, Cloudflare R2, MinIO).
-- Vendor-neutral authentication supporting Google Service Account RS256 JWT signing, direct bearer tokens, OAuth2 refresh tokens, Google ADC, AWS shared credentials (`~/.aws/credentials`), and the external `credential_helper` v1 protocol.
+- Pure-Go, zero-dependency CLI using `.gvc/` for repository config, local cache, and sealed credentials while keeping DVC 3.x storage compatibility (`files/md5/<2>/<30>`, `.dir` manifests, `*.dvc` pointers).
+- Interactive `gvc init` provider wizard (`gdrive://`, `s3://`, local directory, or none) with Google Drive folder URL auto-normalization.
+- Project-embedded encrypted credentials (`.gvc/credentials.enc`) using AES-256-GCM envelope encryption, PBKDF2-HMAC-SHA256 passphrases, HKDF-SHA256 CI master keys (`gvc-key-...`), and optional X25519 SSH key wrapping.
+- Password-first developer UX: `gvc auth seal`, once-only inline TTY unlock on `gvc pull`/`push`, `gvc auth unlock`, `gvc auth export`, `gvc auth grant`, `gvc auth recipients`, and CI fail-fast with `GVC_PASSWORD` / `GVC_KEY` / `GVC_SSH_KEY`.
+- Google Drive (`gdrive://`) API v3 backend with multipart and resumable uploads, Shared Drive support, and automatic rate-limit retry/backoff.
+- S3-compatible (`s3://`) backend with pure-Go AWS Signature Version 4 signing and multipart uploads (AWS S3, Cloudflare R2, MinIO), plus local directory remote backend.
+- Integrity and maintenance tooling: copy-by-default immutable (`0444`) cache with opt-in hardlinks, checkout path-traversal protection, `gvc fsck [--cloud]`, and `gvc gc [--dry]`.
 - Automatic proxy resolution (`--proxy`, `GVC_PROXY`/`DVC_PROXY`, `HTTPS_PROXY`/`HTTP_PROXY`, macOS `scutil --proxy`) with pre-flight reachability probing.
-- CLI commands: `init`, `add`, `push`, `pull`, `fetch`, `checkout`, `status`, `check`, `list-url`, `remote`, `doctor`, `version`.
+- Comprehensive unit and end-to-end (`e2e/`) test suite covering local, S3, sealed credentials, CI fail-fast, credential helpers, shared caches, and integrity checks.

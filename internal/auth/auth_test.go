@@ -57,7 +57,7 @@ func TestResolveGDriveFromCredentialHelper(t *testing.T) {
 
 func TestResolveGDriveDirectAccessToken(t *testing.T) {
 	clearGDriveEnv(t)
-	t.Setenv("GVC_GDRIVE_ACCESS_TOKEN", "ya29.test-token")
+	t.Setenv("GVC_GDRIVE_ACCESS_TOKEN", "test-access-token")
 
 	creds, err := ResolveGDrive(context.Background(), &dvc.RemoteConfig{
 		Name: "assets",
@@ -66,7 +66,7 @@ func TestResolveGDriveDirectAccessToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveGDrive: %v", err)
 	}
-	if creds.AccessToken != "ya29.test-token" || creds.Source != "env:GVC_GDRIVE_ACCESS_TOKEN" {
+	if creds.AccessToken != "test-access-token" || creds.Source != "env:GVC_GDRIVE_ACCESS_TOKEN" {
 		t.Fatalf("unexpected creds: %+v", creds)
 	}
 }

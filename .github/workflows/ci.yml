@@ -17,6 +17,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
+      - name: Verify zero external dependencies
+        run: |
+          if grep -q '^require' go.mod; then
+            echo "go.mod must remain zero-dependency"
+            exit 1
+          fi
       - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)
@@ -27,7 +33,12 @@ jobs:
           fi
       - name: Vet
         run: go vet ./...
-      - name: Test with race detector
-        run: go test -race -v ./...
-      - name: Build
-        run: go build ./cmd/gvc
+      - name: Test with race detector (unit + e2e)
+        run: go test -race -count=1 -v ./...
+      - name: Cross-compile static binaries
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build ./cmd/gvc
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build ./cmd/gvc
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build ./cmd/gvc
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./cmd/gvc
