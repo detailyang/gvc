@@ -47,6 +47,7 @@ type GDrive struct {
 	apiBase    string
 	uploadBase string
 	tokenURL   string
+	retryBase  time.Duration // backoff unit for retries; 0 means 1s (tests shrink it)
 
 	tokenMu     sync.Mutex
 	accessToken string
@@ -161,10 +162,14 @@ func (g *GDrive) doAuthorized(ctx context.Context, buildReq func(token string) (
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
+			delay := time.Duration(attempt) * time.Second
+			if g.retryBase > 0 {
+				delay = time.Duration(attempt) * g.retryBase
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(time.Duration(attempt) * time.Second):
+			case <-time.After(delay):
 			}
 		}
 		tok, err := g.getAccessToken(ctx)
@@ -193,6 +198,18 @@ func (g *GDrive) doAuthorized(ctx context.Context, buildReq func(token string) (
 			_ = resp.Body.Close()
 			lastErr = fmt.Errorf("google drive HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 			continue
+		}
+		if resp.StatusCode == http.StatusForbidden {
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			if isGDriveRateLimit(string(msg)) {
+				lastErr = fmt.Errorf("google drive HTTP 403 rate limit: %s", strings.TrimSpace(string(msg)))
+				continue
+			}
+			// Not a rate limit: hand the 403 response back to the caller.
+			resp.Body = io.NopCloser(bytes.NewReader(msg))
+			resp.ContentLength = int64(len(msg))
+			return resp, nil
 		}
 		return resp, nil
 	}
@@ -577,40 +594,73 @@ func (g *GDrive) List(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	q := fmt.Sprintf("'%s' in parents and trashed = false", baseID)
-	u := fmt.Sprintf("%s/files?q=%s&fields=files(id,name,mimeType)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true",
-		g.apiBase, url.QueryEscape(q))
-	resp, err := g.doAuthorized(ctx, func(token string) (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	var out []string
+	pageToken := ""
+	for {
+		u := fmt.Sprintf("%s/files?q=%s&fields=nextPageToken,files(id,name,mimeType)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true",
+			g.apiBase, url.QueryEscape(q))
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		resp, err := g.doAuthorized(ctx, func(token string) (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			return req, nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		return req, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gdrive list root HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	var res struct {
-		Files []struct {
-			Name     string `json:"name"`
-			MimeType string `json:"mimeType"`
-		} `json:"files"`
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(res.Files))
-	for _, f := range res.Files {
-		name := f.Name
-		if f.MimeType == gdriveFolderMIME {
-			name += "/"
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
 		}
-		out = append(out, name)
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("gdrive list root HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var res struct {
+			NextPageToken string `json:"nextPageToken"`
+			Files         []struct {
+				Name     string `json:"name"`
+				MimeType string `json:"mimeType"`
+			} `json:"files"`
+		}
+		if err := json.Unmarshal(body, &res); err != nil {
+			return nil, err
+		}
+		for _, f := range res.Files {
+			name := f.Name
+			if f.MimeType == gdriveFolderMIME {
+				name += "/"
+			}
+			out = append(out, name)
+		}
+		if res.NextPageToken == "" {
+			break
+		}
+		pageToken = res.NextPageToken
+		if len(out) > 1_000_000 { // defense against a broken/stuck page token
+			break
+		}
 	}
 	return out, nil
+}
+
+// isGDriveRateLimit reports whether a Drive 403 error body is a transient
+// quota/rate-limit error worth retrying.
+func isGDriveRateLimit(body string) bool {
+	for _, marker := range []string{
+		"rateLimitExceeded",
+		"userRateLimitExceeded",
+		"sharingRateLimitExceeded",
+		"quotaExceeded",
+	} {
+		if strings.Contains(body, marker) {
+			return true
+		}
+	}
+	return false
 }

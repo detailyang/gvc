@@ -5,9 +5,10 @@
 - **100% DVC 3.x storage protocol compatible**: Reads and writes standard `.dvc/config`, `.dvc` pointer files, `.dir` manifests (bit-for-bit identical MD5), and `files/md5/<2>/<30>` cache/remote layouts. Switch existing DVC repositories to `gvc` without re-uploading a single byte.
 - **Zero external Go dependencies**: Built strictly on the Go standard library (pure-Go Google Drive v3 client, RS256 Service Account JWT signer, AWS Signature Version 4 S3 client, and DVC YAML/INI parsers). Compiles cleanly offline into a single static binary.
 - **Pluggable, vendor-neutral auth**: Supports standard environment variables, Google Service Accounts (`GOOGLE_APPLICATION_CREDENTIALS`), Google ADC, AWS shared credentials (`~/.aws/credentials`), and a Git-style external `credential_helper` protocol so any secret manager (1Password, Bitwarden, HashiCorp Vault, `pass`, AWS SSO, or a custom script) works out of the box.
-- **Focused remote backends**: First-class **Google Drive** (`gdrive://`, multipart + resumable uploads, Shared Drives) and **S3-compatible object storage** (`s3://` for AWS S3, Cloudflare R2, MinIO).
+- **Focused remote backends**: First-class **Google Drive** (`gdrive://`, multipart + resumable uploads, Shared Drives), **S3-compatible object storage** (`s3://` for AWS S3, Cloudflare R2, MinIO), and **local directories** (`/mnt/nas/store`, `./store`, `file://`, `local://`) for NAS/offline storage.
 - **Proxy-aware by default**: Resolves `--proxy` → `GVC_PROXY` / `DVC_PROXY` → `HTTPS_PROXY` / `HTTP_PROXY` → macOS system proxy (`scutil --proxy`), with fail-fast reachability probing before transferring.
-- **Cross-worktree CAS cache**: Set `GVC_CACHE_DIR` to share one content-addressed cache across Git worktrees with hardlink zero-copy checkouts.
+- **Cross-worktree CAS cache**: Set `GVC_CACHE_DIR` to share one content-addressed cache across Git worktrees. `checkout` copies by default and verifies MD5 while streaming, so cache objects stay read-only (`0444`) and cannot be corrupted by workspace edits; opt into hardlinks with `[cache] type = hardlink` or `GVC_CACHE_TYPE=hardlink`.
+- **Integrity tooling**: `gvc fsck` recomputes MD5s for every referenced object, `gvc gc` prunes unreferenced cache objects, and `gvc status` reports `missing=` counts for partial caches/remotes. `gvc pull` automatically heals corrupt cache objects by re-fetching them.
 
 ## Install
 
@@ -49,10 +50,12 @@ gvc status --cloud path/to/dataset.dvc
 ### New repository (two commands, start to finish)
 
 ```sh
-# 1. Initialize with a Google Drive folder link (or gdrive://<id> / s3://<bucket>)
+# 1. Initialize with a Google Drive folder link (or gdrive://<id> / s3://<bucket> / a local directory)
 gvc init https://drive.google.com/drive/folders/<folder_id>
+# or offline / NAS:
+gvc init /mnt/nas/gvc-store
 
-# 2. Authenticate once per machine (Google Drive or S3)
+# 2. Authenticate once per machine (Google Drive or S3; skipped for local remotes)
 gvc auth login gdrive --service-account /path/to/sa.json
 # or OAuth2 browser login with your Google Cloud client_secret.json:
 # gvc auth login gdrive --client-secret-file client_secret.json
@@ -62,7 +65,16 @@ gvc auth login gdrive --service-account /path/to/sa.json
 
 gvc add assets/
 gvc push assets.dvc
+
+# Verify integrity locally and against the remote
+gvc status data/segments.dvc --cloud
+gvc fsck --cloud
+gvc gc --dry
 ```
+
+Flags and targets may be interleaved in any order (`gvc push assets.dvc -j 8`, `gvc init s3://bucket --endpoint-url ... --region ...`).
+
+`gvc add` refuses to add the repository root, files outside the repository, or anything inside `.git`/`.dvc`/`.gvc`; adding a directory skips that metadata automatically.
 
 ## Authentication (Zero-Init on New Machines & CI)
 
@@ -145,19 +157,29 @@ See [docs/protocol.md](docs/protocol.md) for the exact JSON schemas and DVC 3.x 
 gvc [global flags] <command> [args...]
 
 Commands:
-  init                       Initialize a DVC-compatible repository (.dvc/)
+  init [remote-url]          Initialize .dvc/ (gdrive://, Drive URL, s3://, or local directory)
   add <path>...              Hash files/dirs into CAS cache and write .dvc pointers
-  push [target.dvc...]       Upload tracked objects to remote (gdrive:// or s3://)
+  push [target.dvc...]       Upload tracked objects to remote (gdrive://, s3://, local)
   pull [target.dvc...]       Fetch objects from remote and checkout to workspace
   fetch [target.dvc...]      Download objects into local cache without checkout
   checkout [target.dvc...]   Materialize cached objects into workspace
-  status [--cloud] [target]  Show cache and optional remote sync status
+  status [--cloud] [target]  Show cache/remote sync state (adds missing=N counts)
+  fsck [--cloud] [target]    Recompute MD5 of every referenced object; fail on missing/corrupt
+  gc [--dry] [target]        Remove cache objects unreferenced by .dvc pointers
   check                      Verify remote connectivity and auth (read-only)
   list-url [remote://name]   List top-level entries on the remote
   remote <list|add>          List or configure remotes
   doctor                     Show repo, cache, remote, and proxy diagnostics
   version                    Print version
 ```
+
+## Integrity, GC, and Local Remotes
+
+- **Integrity chain**: cache objects are written `0444`, `checkout` copies and verifies MD5 while streaming, `push` verifies every object before uploading, and directory manifests are always uploaded after their member objects. `gvc fsck` recomputes the full MD5 of every referenced object (add `--cloud` to also check remote presence), and `gvc status` expands `.dir` manifests so a partially missing cache/remote reports `missing=N` / `missing_remote=N` instead of a false `true`.
+- **Self-healing pull**: if a local cache object is corrupt, `gvc pull` drops it and re-fetches it from the remote once; `gvc fsck` then confirms a clean cache.
+- **GC**: `gvc gc --dry` lists unreferenced objects in the local cache (both DVC 3.x `files/md5/...` and legacy `<2>/<30>` layouts); `gvc gc` deletes them. GC refuses to run if a referenced `.dir` manifest is missing from the cache, because its members cannot be enumerated safely.
+- **Local / NAS remotes**: `gvc init /mnt/nas/store`, `gvc remote add -d nas /mnt/nas/store`, `local://./store`, or `file:///mnt/nas/store`. Objects land in the exact DVC layout (`files/md5/<2>/<30>[.dir]`), written `0444` and verified on push, so a plain mounted disk is a first-class remote. Relative paths resolve against the repository root.
+- **checkout mode**: copy (default) keeps cache objects read-only and verifiable; `[cache] type = hardlink` or `GVC_CACHE_TYPE=hardlink` enables zero-copy hardlinks, with the trade-off that workspace edits/chmods mutate the shared cache inode.
 
 ## Contributing
 

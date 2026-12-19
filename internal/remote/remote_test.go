@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/detailyang/gvc/internal/auth"
 )
@@ -343,5 +344,132 @@ func TestGDriveServiceAccountJWTExchange(t *testing.T) {
 	}
 	if !sawGrantType || !sawAssertion {
 		t.Fatalf("expected jwt-bearer exchange, sawGrantType=%v sawAssertion=%v", sawGrantType, sawAssertion)
+	}
+}
+
+func TestGDriveListPaginates(t *testing.T) {
+	var mu sync.Mutex
+	var sawPageToken []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "expires_in": 3600})
+		case r.URL.Path == "/api/files":
+			token := r.URL.Query().Get("pageToken")
+			mu.Lock()
+			sawPageToken = append(sawPageToken, token)
+			mu.Unlock()
+			if token == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"nextPageToken": "page-2",
+					"files": []map[string]string{
+						{"name": "a.txt", "mimeType": "text/plain"},
+						{"name": "files", "mimeType": gdriveFolderMIME},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]string{
+					{"name": "b.txt", "mimeType": "text/plain"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	gd, err := NewGDrive("gdrive://root-folder", &auth.GDriveCredentials{RefreshToken: "rt", ClientID: "cid", ClientSecret: "cs", Source: "test"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gd.apiBase = srv.URL + "/api"
+	gd.tokenURL = srv.URL + "/token"
+	gd.retryBase = time.Millisecond
+
+	entries, err := gd.List(context.Background())
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	want := []string{"a.txt", "files/", "b.txt"}
+	if strings.Join(entries, ",") != strings.Join(want, ",") {
+		t.Fatalf("List = %v, want %v", entries, want)
+	}
+	mu.Lock()
+	pages := append([]string(nil), sawPageToken...)
+	mu.Unlock()
+	if len(pages) != 2 || pages[0] != "" || pages[1] != "page-2" {
+		t.Fatalf("pageToken requests = %v, want [\"\" page-2]", pages)
+	}
+}
+
+func TestGDriveRetriesRateLimit403(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "expires_in": 3600})
+			return
+		}
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}],"message":"Rate Limit Exceeded"}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": []map[string]string{}})
+	}))
+	defer srv.Close()
+
+	gd, err := NewGDrive("gdrive://root-folder", &auth.GDriveCredentials{RefreshToken: "rt", ClientID: "cid", ClientSecret: "cs", Source: "test"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gd.apiBase = srv.URL + "/api"
+	gd.tokenURL = srv.URL + "/token"
+	gd.retryBase = time.Millisecond
+
+	if _, err := gd.List(context.Background()); err != nil {
+		t.Fatalf("List after 403 rate limit: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2 (one retry)", calls)
+	}
+}
+
+func TestGDriveDoesNotRetryNonRateLimit403(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "expires_in": 3600})
+			return
+		}
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"code":403,"errors":[{"reason":"insufficientFilePermissions"}],"message":"The user does not have sufficient permissions"}}`))
+	}))
+	defer srv.Close()
+
+	gd, err := NewGDrive("gdrive://root-folder", &auth.GDriveCredentials{RefreshToken: "rt", ClientID: "cid", ClientSecret: "cs", Source: "test"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gd.apiBase = srv.URL + "/api"
+	gd.tokenURL = srv.URL + "/token"
+	gd.retryBase = time.Millisecond
+
+	_, err = gd.List(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("List: got %v, want 403 error", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 (no retry for permission error)", calls)
 	}
 }

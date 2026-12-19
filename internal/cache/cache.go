@@ -15,6 +15,26 @@ import (
 // <root>/files/md5/<2-hex>/<30-hex>[.dir]
 type Store struct {
 	Root string
+
+	// Hardlink enables zero-copy hardlink checkouts. It is off by default:
+	// a hardlinked workspace file shares its inode with the immutable cache
+	// object, so an in-place edit (or chmod) of the workspace file mutates the
+	// cache and silently corrupts the object. With copy checkouts the cache
+	// object keeps its 0444 protection and every checkout is integrity-checked.
+	Hardlink bool
+}
+
+// SetType configures the checkout strategy from a DVC-style comma list
+// (e.g. "reflink,copy" or "hardlink"). Only "hardlink" changes behaviour;
+// everything else selects the safe copy default.
+func (s *Store) SetType(spec string) {
+	s.Hardlink = false
+	for _, part := range strings.Split(spec, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), "hardlink") {
+			s.Hardlink = true
+			return
+		}
+	}
 }
 
 // Open opens (or prepares) the cache directory for repoRoot.
@@ -189,8 +209,10 @@ func (s *Store) PutReader(r io.Reader, expectedHash string) (string, int64, erro
 	return targetHash, n, nil
 }
 
-// CheckoutFile materializes a cached object to dstPath. It tries hardlink first
-// (fast, zero-copy) and falls back to copy across filesystems.
+// CheckoutFile materializes a cached object to dstPath. By default it copies
+// and verifies the object's MD5 while streaming, so corrupt cache entries are
+// never written into the workspace and the cache object keeps its 0444 mode.
+// Hardlink checkouts are opt-in via Store.Hardlink.
 func (s *Store) CheckoutFile(hash, dstPath string) error {
 	src, ok, err := s.Lookup(hash)
 	if err != nil {
@@ -202,20 +224,30 @@ func (s *Store) CheckoutFile(hash, dstPath string) error {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return err
 	}
-	// Remove existing destination (even if read-only from prior hardlink).
+	// Remove an existing destination. Unlink does not need write permission on
+	// the file itself, so the happy path never touches the shared inode's mode.
 	if _, err := os.Lstat(dstPath); err == nil {
-		_ = os.Chmod(dstPath, 0o644)
 		if err := os.Remove(dstPath); err != nil {
-			return err
+			// Windows refuses to unlink read-only files; retry after chmod.
+			_ = os.Chmod(dstPath, 0o644)
+			if err := os.Remove(dstPath); err != nil {
+				return err
+			}
 		}
 	}
-	if err := os.Link(src, dstPath); err == nil {
-		return nil
+	if s.Hardlink {
+		if err := os.Link(src, dstPath); err == nil {
+			// The link shares its inode with the cache object, so this chmod
+			// also makes the cache object writable. That is the documented
+			// trade-off of hardlink mode.
+			_ = os.Chmod(dstPath, 0o644)
+			return nil
+		}
 	}
-	return copyFileAtomic(src, dstPath)
+	return copyFileAtomic(src, dstPath, hash)
 }
 
-func copyFileAtomic(src, dst string) error {
+func copyFileAtomic(src, dst, expectedHash string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -229,9 +261,17 @@ func copyFileAtomic(src, dst string) error {
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
 
-	if _, err := io.Copy(tmp, in); err != nil {
+	h := md5.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), in); err != nil {
 		_ = tmp.Close()
 		return err
+	}
+	if expectedHash != "" {
+		want := strings.TrimSuffix(expectedHash, ".dir")
+		if got := hex.EncodeToString(h.Sum(nil)); got != want {
+			_ = tmp.Close()
+			return fmt.Errorf("cache object %s is corrupt (md5 %s): %w", expectedHash, got, ErrObjectCorrupt)
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return err
@@ -240,4 +280,136 @@ func copyFileAtomic(src, dst string) error {
 		return err
 	}
 	return os.Rename(tmpName, dst)
+}
+
+// ErrObjectNotFound is wrapped by operations that need a cache object which is
+// absent locally (as opposed to present but corrupt).
+var ErrObjectNotFound = errors.New("object not found in local cache")
+
+// ErrObjectCorrupt is wrapped when a cache object exists but its content does
+// not match its hash.
+var ErrObjectCorrupt = errors.New("object corrupt in local cache")
+
+// Verify recomputes the MD5 of a cached object and compares it with its hash.
+func (s *Store) Verify(hash string) error {
+	p, ok, err := s.Lookup(hash)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%s: %w", hash, ErrObjectNotFound)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := md5.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != strings.TrimSuffix(hash, ".dir") {
+		return fmt.Errorf("object %s is corrupt (md5 %s): %w", hash, got, ErrObjectCorrupt)
+	}
+	return nil
+}
+
+// Object describes one content-addressed file in the cache.
+type Object struct {
+	Hash string
+	Path string
+	Size int64
+}
+
+// Walk visits every object file in the cache, covering both the DVC 3.x layout
+// (files/md5/<2>/<30>) and the legacy DVC 2.x layout (<2>/<30>). Temporary
+// files and unknown entries are skipped.
+func (s *Store) Walk(fn func(Object) error) error {
+	if err := walkObjectLayout(filepath.Join(s.Root, "files", "md5"), fn); err != nil {
+		return err
+	}
+	return walkObjectLayout(s.Root, fn)
+}
+
+func walkObjectLayout(layoutRoot string, fn func(Object) error) error {
+	entries, err := os.ReadDir(layoutRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, de := range entries {
+		prefix := de.Name()
+		if !de.IsDir() || len(prefix) != 2 || !isHexString(prefix) {
+			continue
+		}
+		dir := filepath.Join(layoutRoot, prefix)
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, fe := range files {
+			if fe.IsDir() {
+				continue
+			}
+			name := fe.Name()
+			base := strings.TrimSuffix(name, ".dir")
+			if len(base) != 30 || !isHexString(base) {
+				continue
+			}
+			info, err := fe.Info()
+			if err != nil {
+				continue
+			}
+			if err := fn(Object{Hash: prefix + name, Path: filepath.Join(dir, name), Size: info.Size()}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			continue
+		}
+		return false
+	}
+	return len(s) > 0
+}
+
+// Remove deletes an object from the cache (3.x and legacy locations) and
+// reports the number of bytes freed.
+func (s *Store) Remove(hash string) (int64, bool, error) {
+	p3, err := s.ObjectPath(hash)
+	if err != nil {
+		return 0, false, err
+	}
+	pl, err := s.LegacyObjectPath(hash)
+	if err != nil {
+		return 0, false, err
+	}
+	var freed int64
+	removed := false
+	for _, p := range []string{p3, pl} {
+		st, err := os.Stat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return freed, removed, err
+		}
+		if err := os.Remove(p); err != nil {
+			_ = os.Chmod(p, 0o644)
+			if err := os.Remove(p); err != nil {
+				return freed, removed, err
+			}
+		}
+		freed += st.Size()
+		removed = true
+	}
+	return freed, removed, nil
 }

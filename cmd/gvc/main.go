@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -101,6 +102,10 @@ func run(args []string) error {
 		return cmdFetch(gf, cmdArgs)
 	case "checkout":
 		return cmdCheckout(gf, cmdArgs)
+	case "fsck":
+		return cmdFSCK(gf, cmdArgs)
+	case "gc":
+		return cmdGC(gf, cmdArgs)
 	case "status":
 		return cmdStatus(gf, cmdArgs)
 	case "check":
@@ -123,6 +128,79 @@ func startDir(gf globalFlags) (string, error) {
 	return os.Getwd()
 }
 
+// parseArgs parses flags even when they appear after positional arguments,
+// DVC-style (`gvc init s3://bucket --endpoint-url ...`). Go's flag package
+// stops at the first non-flag argument, which silently dropped such options.
+func parseArgs(fs *flag.FlagSet, args []string) error {
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(a) < 2 || a[0] != '-' {
+			positional = append(positional, a)
+			continue
+		}
+		name := strings.TrimLeft(a, "-")
+		if name == "" {
+			positional = append(positional, a)
+			continue
+		}
+		if strings.ContainsRune(name, '=') {
+			flags = append(flags, a)
+			continue
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			// Unknown flag: let fs.Parse report it.
+			flags = append(flags, a)
+			continue
+		}
+		flags = append(flags, a)
+		if _, isBool := f.Value.(interface{ IsBoolFlag() bool }); isBool {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	combined := make([]string, 0, len(flags)+1+len(positional))
+	combined = append(combined, flags...)
+	combined = append(combined, "--")
+	combined = append(combined, positional...)
+	return fs.Parse(combined)
+}
+
+// cacheType resolves the checkout strategy: GVC_CACHE_TYPE is overridden by
+// [cache] type from repo config when set.
+func cacheType(cfg *dvc.Config) string {
+	t := strings.TrimSpace(os.Getenv("GVC_CACHE_TYPE"))
+	if cfg != nil && strings.TrimSpace(cfg.Cache.Type) != "" {
+		t = strings.TrimSpace(cfg.Cache.Type)
+	}
+	return t
+}
+
+// supportedRemoteURL reports whether raw can be used as a gvc remote.
+func supportedRemoteURL(raw string) bool {
+	return strings.HasPrefix(raw, "gdrive://") || strings.HasPrefix(raw, "s3://") || remote.IsLocalURL(raw)
+}
+
+// addCommonFlags registers the global flags on a subcommand FlagSet so they
+// can also be given after the subcommand (e.g. `gvc status x.dvc -q`).
+func addCommonFlags(fs *flag.FlagSet, gf *globalFlags) {
+	fs.StringVar(&gf.remoteName, "r", gf.remoteName, "remote name")
+	fs.StringVar(&gf.remoteName, "remote", gf.remoteName, "remote name")
+	fs.IntVar(&gf.jobs, "j", gf.jobs, "concurrent transfer workers")
+	fs.IntVar(&gf.jobs, "jobs", gf.jobs, "concurrent transfer workers")
+	fs.StringVar(&gf.proxyURL, "proxy", gf.proxyURL, "explicit proxy URL")
+	fs.BoolVar(&gf.noProxy, "no-proxy", gf.noProxy, "disable proxy auto-detection")
+	fs.BoolVar(&gf.quiet, "q", gf.quiet, "suppress non-error status output")
+}
+
 func openLocalEngine(gf globalFlags) (*engine.Engine, *dvc.Config, error) {
 	dir, err := startDir(gf)
 	if err != nil {
@@ -136,9 +214,11 @@ func openLocalEngine(gf globalFlags) (*engine.Engine, *dvc.Config, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	store := cache.Open(root, cfg.Cache.Dir)
+	store.SetType(cacheType(cfg))
 	eng := &engine.Engine{
 		RepoRoot: root,
-		Cache:    cache.Open(root, cfg.Cache.Dir),
+		Cache:    store,
 		Jobs:     gf.jobs,
 		Out:      os.Stdout,
 	}
@@ -153,19 +233,22 @@ func attachRemote(ctx context.Context, eng *engine.Engine, cfg *dvc.Config, gf g
 	if err != nil {
 		return err
 	}
-	resProxy, err := proxy.Resolve(gf.proxyURL, rc.Proxy, gf.noProxy)
-	if err != nil {
-		return err
-	}
-	if resProxy != nil {
-		if err := resProxy.Probe(3 * time.Second); err != nil {
+	httpClient := &http.Client{}
+	if !remote.IsLocalURL(rc.URL) {
+		resProxy, err := proxy.Resolve(gf.proxyURL, rc.Proxy, gf.noProxy)
+		if err != nil {
 			return err
 		}
-		if !gf.quiet {
-			fmt.Fprintf(os.Stderr, "gvc: proxy %s (%s)\n", resProxy.URL.String(), resProxy.Source)
+		if resProxy != nil {
+			if err := resProxy.Probe(3 * time.Second); err != nil {
+				return err
+			}
+			if !gf.quiet {
+				fmt.Fprintf(os.Stderr, "gvc: proxy %s (%s)\n", resProxy.URL.String(), resProxy.Source)
+			}
 		}
+		httpClient = proxy.NewHTTPClient(resProxy)
 	}
-	httpClient := proxy.NewHTTPClient(resProxy)
 	backend, err := remote.Open(ctx, rc, httpClient)
 	if err != nil {
 		return err
@@ -180,7 +263,8 @@ func cmdInit(gf globalFlags, args []string) error {
 	endpoint := fs.String("endpoint-url", "", "custom S3/R2 endpoint URL")
 	region := fs.String("region", "", "S3/R2 region")
 	credHelper := fs.String("credential-helper", "", "external command outputting credentials JSON to stdout")
-	if err := fs.Parse(args); err != nil {
+	addCommonFlags(fs, &gf)
+	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
 
@@ -207,8 +291,8 @@ func cmdInit(gf globalFlags, args []string) error {
 
 	if fs.NArg() > 0 {
 		rawURL := dvc.NormalizeRemoteURL(fs.Arg(0))
-		if !strings.HasPrefix(rawURL, "gdrive://") && !strings.HasPrefix(rawURL, "s3://") {
-			return fmt.Errorf("unsupported remote URL %q (expected gdrive://<folder_id>, a Google Drive folder URL, or s3://<bucket>)", fs.Arg(0))
+		if !supportedRemoteURL(rawURL) {
+			return fmt.Errorf("unsupported remote URL %q (expected gdrive://<folder_id>, a Google Drive folder URL, s3://<bucket>, or a local directory path)", fs.Arg(0))
 		}
 		rc := &dvc.RemoteConfig{
 			Name:             *remoteName,
@@ -275,7 +359,7 @@ func cmdAuthSeal(gf globalFlags, args []string) error {
 	keyFlag := fs.String("key", "", "explicit master key or passphrase")
 	fromFile := fs.String("from-file", "", "read credentials JSON directly from file instead of resolving active auth")
 	label := fs.String("label", "", "optional label for the key/passphrase recipient")
-	if err := fs.Parse(args); err != nil {
+	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
 
@@ -469,7 +553,7 @@ func cmdAuthGrant(gf globalFlags, args []string) error {
 	passwordFlag := fs.String("password", "", "authorize an explicit passphrase")
 	keyFlag := fs.String("key", "", "authorize an explicit key or passphrase")
 	label := fs.String("label", "", "optional label for the new recipient")
-	if err := fs.Parse(args); err != nil {
+	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
 	explicitSecret := strings.TrimSpace(*passwordFlag)
@@ -541,7 +625,7 @@ func cmdAuthUnlock(gf globalFlags, args []string) error {
 	fs := flag.NewFlagSet("auth unlock", flag.ContinueOnError)
 	keyFlag := fs.String("key", "", "master key or passphrase (defaults to GVC_KEY / GVC_PASSWORD or prompt)")
 	passwordFlag := fs.String("password", "", "repository password (alias for --key)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
 
@@ -587,7 +671,7 @@ func cmdAuthUnlock(gf globalFlags, args []string) error {
 func cmdAuthExport(gf globalFlags, args []string) error {
 	fs := flag.NewFlagSet("auth export", flag.ContinueOnError)
 	rawFlag := fs.Bool("raw", false, "print only the raw key/password")
-	if err := fs.Parse(args); err != nil {
+	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
 
@@ -665,7 +749,7 @@ func cmdAuthLogin(gf globalFlags, args []string) error {
 	sessionToken := fs.String("session-token", "", "S3 session token (s3, optional)")
 	endpoint := fs.String("endpoint-url", "", "custom S3/R2 endpoint URL (s3)")
 	region := fs.String("region", "", "S3/R2 region (s3)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
 
@@ -836,7 +920,7 @@ func cmdAuthStatus(gf globalFlags) error {
 func cmdAuthLogout(gf globalFlags, args []string) error {
 	fs := flag.NewFlagSet("auth logout", flag.ContinueOnError)
 	profile := fs.String("profile", "default", "local credential profile name")
-	if err := fs.Parse(args); err != nil {
+	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
 	scheme := "gdrive"
@@ -868,14 +952,18 @@ func cmdAuthLogout(gf globalFlags, args []string) error {
 }
 
 func cmdAdd(gf globalFlags, args []string) error {
-	if len(args) == 0 {
+	targets, err := parseTransferFlags("add", &gf, args)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
 		return errors.New("usage: gvc add <file-or-dir>...")
 	}
 	eng, _, err := openLocalEngine(gf)
 	if err != nil {
 		return err
 	}
-	for _, target := range args {
+	for _, target := range targets {
 		ptrPath, out, err := eng.Add(target)
 		if err != nil {
 			return err
@@ -893,14 +981,8 @@ func cmdAdd(gf globalFlags, args []string) error {
 
 func parseTransferFlags(name string, gf *globalFlags, args []string) ([]string, error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.StringVar(&gf.remoteName, "r", gf.remoteName, "remote name")
-	fs.StringVar(&gf.remoteName, "remote", gf.remoteName, "remote name")
-	fs.IntVar(&gf.jobs, "j", gf.jobs, "concurrent transfer workers")
-	fs.IntVar(&gf.jobs, "jobs", gf.jobs, "concurrent transfer workers")
-	fs.StringVar(&gf.proxyURL, "proxy", gf.proxyURL, "explicit proxy URL")
-	fs.BoolVar(&gf.noProxy, "no-proxy", gf.noProxy, "disable proxy auto-detection")
-	fs.BoolVar(&gf.quiet, "q", gf.quiet, "suppress non-error status output")
-	if err := fs.Parse(args); err != nil {
+	addCommonFlags(fs, gf)
+	if err := parseArgs(fs, args); err != nil {
 		return nil, err
 	}
 	return fs.Args(), nil
@@ -988,11 +1070,15 @@ func cmdFetch(gf globalFlags, args []string) error {
 }
 
 func cmdCheckout(gf globalFlags, args []string) error {
+	targets, err := parseTransferFlags("checkout", &gf, args)
+	if err != nil {
+		return err
+	}
 	eng, _, err := openLocalEngine(gf)
 	if err != nil {
 		return err
 	}
-	ptrs, err := eng.ResolveTargets(args)
+	ptrs, err := eng.ResolveTargets(targets)
 	if err != nil {
 		return err
 	}
@@ -1010,7 +1096,8 @@ func cmdStatus(gf globalFlags, args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	cloud := fs.Bool("cloud", false, "compare against remote storage")
 	fs.BoolVar(cloud, "c", false, "compare against remote storage")
-	if err := fs.Parse(args); err != nil {
+	addCommonFlags(fs, &gf)
+	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
 	ctx := context.Background()
@@ -1041,9 +1128,103 @@ func cmdStatus(gf globalFlags, args []string) error {
 			rel = it.Pointer
 		}
 		if *cloud {
-			fmt.Printf("%s\tcache=%v\tremote=%v\t%s\n", rel, it.InCache, it.InRemote, it.Hash)
+			fmt.Printf("%s\tcache=%v\tremote=%v\t%s", rel, it.InCache, it.InRemote, it.Hash)
+			if it.MissingObjs > 0 {
+				fmt.Printf("\tmissing=%d", it.MissingObjs)
+			}
+			if it.MissingRemote > 0 {
+				fmt.Printf("\tmissing_remote=%d", it.MissingRemote)
+			}
+			fmt.Println()
 		} else {
-			fmt.Printf("%s\tcache=%v\t%s\n", rel, it.InCache, it.Hash)
+			fmt.Printf("%s\tcache=%v\t%s", rel, it.InCache, it.Hash)
+			if it.MissingObjs > 0 {
+				fmt.Printf("\tmissing=%d", it.MissingObjs)
+			}
+			fmt.Println()
+		}
+	}
+	return nil
+}
+
+func cmdFSCK(gf globalFlags, args []string) error {
+	fs := flag.NewFlagSet("fsck", flag.ContinueOnError)
+	cloud := fs.Bool("cloud", false, "also verify referenced objects exist on the remote")
+	fs.BoolVar(cloud, "c", false, "also verify referenced objects exist on the remote")
+	addCommonFlags(fs, &gf)
+	if err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	eng, cfg, err := openLocalEngine(gf)
+	if err != nil {
+		return err
+	}
+	if *cloud {
+		if err := attachRemote(ctx, eng, cfg, gf); err != nil {
+			return err
+		}
+	}
+	ptrs, err := eng.ResolveTargets(fs.Args())
+	if err != nil {
+		return err
+	}
+	res, err := eng.FSCK(ctx, ptrs, *cloud)
+	if err != nil {
+		return err
+	}
+	verdict := "OK"
+	if !res.OK() {
+		verdict = "FAILED"
+	}
+	fmt.Printf("%s: %d object(s) checked, %d missing locally, %d corrupt locally, %d missing on remote\n",
+		verdict, res.Objects, len(res.MissingLocal), len(res.Corrupt), len(res.MissingRemote))
+	for _, h := range res.MissingLocal {
+		fmt.Printf("  missing-local   %s\n", h)
+	}
+	for _, h := range res.Corrupt {
+		fmt.Printf("  corrupt-local   %s\n", h)
+	}
+	for _, h := range res.MissingRemote {
+		fmt.Printf("  missing-remote  %s\n", h)
+	}
+	if !res.OK() {
+		return fmt.Errorf("fsck found problems")
+	}
+	return nil
+}
+
+func cmdGC(gf globalFlags, args []string) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	dry := fs.Bool("dry", false, "report unreferenced objects without deleting them")
+	fs.BoolVar(dry, "n", false, "report unreferenced objects without deleting them")
+	addCommonFlags(fs, &gf)
+	if err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	eng, _, err := openLocalEngine(gf)
+	if err != nil {
+		return err
+	}
+	ptrs, err := eng.ResolveTargets(fs.Args())
+	if err != nil {
+		return err
+	}
+	res, err := eng.GC(ctx, ptrs, *dry)
+	if err != nil {
+		return err
+	}
+	verb := "removed"
+	if *dry {
+		verb = "would remove"
+	}
+	if !gf.quiet {
+		fmt.Printf("gc: %s %d object(s) (%d bytes), %d kept\n", verb, res.Removed, res.FreedBytes, res.Keep)
+		if *dry {
+			for _, h := range res.RemovedList {
+				fmt.Printf("  %s\n", h)
+			}
 		}
 	}
 	return nil
@@ -1119,7 +1300,7 @@ func cmdRemote(gf globalFlags, args []string) error {
 		endpoint := fs.String("endpoint-url", "", "custom S3/R2 endpoint URL")
 		region := fs.String("region", "", "S3/R2 region")
 		credHelper := fs.String("credential-helper", "", "external command outputting credentials JSON to stdout")
-		if err := fs.Parse(args[1:]); err != nil {
+		if err := parseArgs(fs, args[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() < 2 {
@@ -1131,6 +1312,9 @@ func cmdRemote(gf globalFlags, args []string) error {
 			EndpointURL:      *endpoint,
 			Region:           *region,
 			CredentialHelper: *credHelper,
+		}
+		if !supportedRemoteURL(rc.URL) {
+			return fmt.Errorf("unsupported remote URL %q (expected gdrive://<folder_id>, s3://<bucket>, or a local directory path)", fs.Arg(1))
 		}
 		cfgFile := filepath.Join(eng.RepoRoot, ".dvc", "config")
 		if *local {
@@ -1171,19 +1355,23 @@ Usage:
   gvc [global flags] <command> [args...]
 
 Commands:
-  init [remote-url]          Initialize .dvc/ (optionally with gdrive://, Drive URL, or s3://)
+  init [remote-url]          Initialize .dvc/ (gdrive://, Drive URL, s3://, or local directory)
   auth <cmd>                 Manage auth: seal, unlock, export, grant, recipients, login, status, logout
   add <path>...              Hash files/dirs into CAS cache and write .dvc pointers
-  push [target.dvc...]       Upload tracked objects to remote (gdrive:// or s3://)
+  push [target.dvc...]       Upload tracked objects to remote (gdrive://, s3://, local)
   pull [target.dvc...]       Fetch objects from remote and checkout to workspace
   fetch [target.dvc...]      Download objects into local cache without checkout
   checkout [target.dvc...]   Materialize cached objects into workspace
   status [--cloud] [target]  Show cache and optional remote sync status
+  fsck [--cloud] [target]    Verify cache/remote object integrity (full MD5 check)
+  gc [--dry] [target]        Remove cache objects unreferenced by .dvc pointers
   check                      Verify remote connectivity and auth (read-only)
   list-url [remote://name]   List top-level entries on the remote
   remote <list|add>          List or configure remotes
   doctor                     Show repo, cache, remote, and proxy diagnostics
   version                    Print version
+
+Flags may appear before or after positional arguments (DVC-style).
 
 Global Flags:
   -r, --remote <name>        Remote name (default: [core] remote)
@@ -1192,5 +1380,10 @@ Global Flags:
   -j <N>                     Concurrent workers (default 4)
   -C <dir>                   Run in directory
   -q                         Quiet output
+
+Environment:
+  GVC_CACHE_DIR              Shared CAS cache directory across worktrees
+  GVC_CACHE_TYPE             copy (default) or hardlink checkout mode
+  GVC_PROXY / DVC_PROXY      Explicit proxy URL
 `)
 }

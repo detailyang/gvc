@@ -51,6 +51,31 @@ Configuration files are merged in ascending precedence order:
 4. `.dvc/config.local` (machine-local, gitignored)
 5. `.gvc/config.local` (machine-local, gitignored)
 
+### 1.5 Local Remotes (`local://`, `file://`, plain paths)
+
+A local directory remote uses the same relative layout as cloud remotes:
+`<root>/files/md5/<2>/<30>[.dir]` (plus legacy `<root>/<2>/<30>[.dir]` reads).
+Objects are verified against their hash on `push`, written via a temp file and
+committed `0444`. Accepted URL forms: absolute path, `./` or `../` relative
+path (resolved against the repository root), `~/` path, `file://<path>`,
+`local://<path>`. No proxy or credentials are used for local remotes.
+
+### 1.6 Cache Safety and Integrity
+
+- Cache objects are immutable and stored `0444` in both the 3.x and legacy layouts.
+- `checkout` defaults to copy (never hardlink) and verifies the MD5 of each
+  object while streaming it to the workspace, so a corrupt cache object is
+  reported instead of materialized. Hardlink checkouts require
+  `[cache] type = hardlink` / `GVC_CACHE_TYPE=hardlink` and share the cache inode.
+- `status` expands `.dir` manifests and reports missing member counts
+  (`missing=`, `missing_remote=`); `fsck` recomputes full MD5s for every
+  referenced object; `gc` removes unreferenced cache objects.
+- Pointer `path` values and `.dir` manifest `relpath` values are untrusted:
+  `checkout` rejects absolute paths and any path that escapes the repository
+  (`..`), and `add` refuses to add the repository root or paths outside it.
+- `push` verifies each object's MD5 before uploading and uploads leaf objects
+  before the `.dir` manifests that reference them.
+
 ## 2. External `credential_helper` Protocol (v1)
 
 To keep `gvc` completely vendor-neutral, any secret manager or custom script can supply credentials by printing a JSON object to `stdout` and exiting with status `0`.

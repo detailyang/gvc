@@ -40,8 +40,10 @@ func Open(ctx context.Context, rc *dvc.RemoteConfig, httpClient *http.Client) (B
 			return nil, err
 		}
 		return NewS3(rawURL, creds, httpClient)
+	case IsLocalURL(rawURL):
+		return NewLocal(rawURL, rc.RepoRoot)
 	default:
-		return nil, fmt.Errorf("unsupported remote URL %q (supported schemes: gdrive://, s3://)", rawURL)
+		return nil, fmt.Errorf("unsupported remote URL %q (supported: gdrive://, s3://, local directory path)", rawURL)
 	}
 }
 

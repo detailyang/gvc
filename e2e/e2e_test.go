@@ -1,0 +1,812 @@
+// Package e2e exercises the gvc CLI end-to-end: it builds the real binary and
+// drives it through local and S3 remotes, covering round-trips, integrity
+// checks, gc, path containment, and flag placement.
+package e2e
+
+import (
+	"bytes"
+	"crypto/md5"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+)
+
+var gvcBin string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "gvc-e2e-bin-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err)
+		os.Exit(1)
+	}
+	gvcBin = filepath.Join(dir, "gvc")
+	build := exec.Command("go", "build", "-o", gvcBin, "./cmd/gvc")
+	build.Dir = ".."
+	if out, err := build.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "build gvc: %v\n%s\n", err, out)
+		_ = os.RemoveAll(dir)
+		os.Exit(1)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+type cmdResult struct {
+	stdout string
+	stderr string
+	err    error
+}
+
+func hermeticEnv() []string {
+	dropExact := map[string]bool{
+		"GVC_CACHE_TYPE": true, "GVC_CACHE_DIR": true,
+		"GVC_PROXY": true, "DVC_PROXY": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true,
+		"http_proxy": true, "https_proxy": true, "all_proxy": true,
+	}
+	var env []string
+	for _, kv := range os.Environ() {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			name = kv[:i]
+		}
+		if dropExact[name] || strings.HasPrefix(name, "AWS_") || strings.HasPrefix(name, "GVC_") || strings.HasPrefix(name, "DVC_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return env
+}
+
+func runGVC(t *testing.T, dir string, env []string, args ...string) cmdResult {
+	t.Helper()
+	cmd := exec.Command(gvcBin, args...)
+	cmd.Dir = dir
+	cmd.Env = append(hermeticEnv(), env...)
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	err := cmd.Run()
+	return cmdResult{stdout: out.String(), stderr: errb.String(), err: err}
+}
+
+func mustOK(t *testing.T, res cmdResult, what string) cmdResult {
+	t.Helper()
+	if res.err != nil {
+		t.Fatalf("%s failed: %v\nstdout: %s\nstderr: %s", what, res.err, res.stdout, res.stderr)
+	}
+	return res
+}
+
+func mustFail(t *testing.T, res cmdResult, what, wantSubstr string) {
+	t.Helper()
+	if res.err == nil {
+		t.Fatalf("%s unexpectedly succeeded\nstdout: %s\nstderr: %s", what, res.stdout, res.stderr)
+	}
+	if wantSubstr != "" {
+		combined := res.stdout + res.stderr
+		if !strings.Contains(combined, wantSubstr) {
+			t.Fatalf("%s: output missing %q\nstdout: %s\nstderr: %s", what, wantSubstr, res.stdout, res.stderr)
+		}
+	}
+}
+
+func mustContain(t *testing.T, haystack, needle, what string) {
+	t.Helper()
+	if !strings.Contains(haystack, needle) {
+		t.Fatalf("%s: missing %q in:\n%s", what, needle, haystack)
+	}
+}
+
+func md5Bytes(b []byte) string {
+	sum := md5.Sum(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func md5File(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return md5Bytes(data)
+}
+
+func writeFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFileMode(t *testing.T, path string, data []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// listFiles returns sorted slash-separated paths of regular files under base.
+func listFiles(t *testing.T, base string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.Walk(base, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(base, p)
+		if err != nil {
+			return err
+		}
+		out = append(out, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func cacheObjectPath(repo, hash string) string {
+	return filepath.Join(repo, ".dvc", "cache", "files", "md5", hash[:2], hash[2:])
+}
+
+// --- local remote: full data lifecycle ---
+
+func TestE2ELocalRemoteFullCycle(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	remoteDir := filepath.Join(root, "remote-store")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	alpha := []byte("alpha-payload\n")
+	bin := make([]byte, 128*1024)
+	for i := range bin {
+		bin[i] = byte(i*31 + i/251)
+	}
+	writeFile(t, filepath.Join(repo, "data", "a.txt"), alpha)
+	writeFile(t, filepath.Join(repo, "data", "sub", "b.bin"), bin)
+	// VCS/DVC metadata inside the added directory must be skipped.
+	writeFile(t, filepath.Join(repo, "data", ".git", "HEAD"), []byte("ref: refs/heads/main\n"))
+	writeFile(t, filepath.Join(repo, "data", ".dvc", "config"), []byte("[core]\n"))
+
+	// init with a flag after the positional remote path.
+	mustOK(t, runGVC(t, repo, nil, "init", remoteDir, "--name", "store"), "init local remote")
+	cfgRaw, err := os.ReadFile(filepath.Join(repo, ".dvc", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := string(cfgRaw)
+	for _, want := range []string{"[core]", "remote = store", `['remote "store"']`, "url = " + remoteDir} {
+		mustContain(t, cfg, want, ".dvc/config")
+	}
+
+	// add with flags after positional args.
+	addRes := mustOK(t, runGVC(t, repo, nil, "add", "data", "-j", "2"), "add")
+	mustContain(t, addRes.stdout, "added data.dvc", "add output")
+
+	ptrRaw, err := os.ReadFile(filepath.Join(repo, "data.dvc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptr := string(ptrRaw)
+	for _, want := range []string{"md5: ", ".dir", "nfiles: 2", "hash: md5", "path: data"} {
+		mustContain(t, ptr, want, "data.dvc pointer")
+	}
+	giRaw, err := os.ReadFile(filepath.Join(repo, ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(giRaw)); got != "/data" {
+		t.Fatalf(".gitignore = %q, want /data", got)
+	}
+
+	cacheFiles := listFiles(t, filepath.Join(repo, ".dvc", "cache", "files", "md5"))
+	if len(cacheFiles) != 3 {
+		t.Fatalf("cache has %d objects, want 3 (2 files + manifest): %v", len(cacheFiles), cacheFiles)
+	}
+	for _, rel := range cacheFiles {
+		st, err := os.Stat(filepath.Join(repo, ".dvc", "cache", "files", "md5", rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o444 {
+			t.Fatalf("cache object %s mode = %o, want 0444", rel, st.Mode().Perm())
+		}
+	}
+
+	// status / fsck on a healthy repo.
+	statusRes := mustOK(t, runGVC(t, repo, nil, "status", "data.dvc"), "status")
+	mustContain(t, statusRes.stdout, "cache=true", "status output")
+	fsckRes := mustOK(t, runGVC(t, repo, nil, "fsck"), "fsck")
+	mustContain(t, fsckRes.stdout, "OK: 3 object(s) checked", "fsck output")
+
+	// push with a flag after the target.
+	pushRes := mustOK(t, runGVC(t, repo, nil, "push", "data.dvc", "-j", "2"), "push")
+	mustContain(t, pushRes.stdout, "3 object(s) pushed, 0 already", "push output")
+
+	remoteFiles := listFiles(t, filepath.Join(remoteDir, "files", "md5"))
+	if len(remoteFiles) != 3 {
+		t.Fatalf("remote has %d objects, want 3: %v", len(remoteFiles), remoteFiles)
+	}
+	for _, rel := range remoteFiles {
+		// relative to files/md5: "<2-hex>/<30-hex>[.dir]"
+		parts := strings.Split(rel, "/")
+		if len(parts) != 2 || len(parts[0]) != 2 {
+			t.Fatalf("remote object %q not in files/md5/<2>/<30>[.dir] layout", rel)
+		}
+		base := strings.TrimSuffix(parts[1], ".dir")
+		if len(base) != 30 {
+			t.Fatalf("remote object %q has bad hash length", rel)
+		}
+		st, err := os.Stat(filepath.Join(remoteDir, "files", "md5", rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o444 {
+			t.Fatalf("remote object %s mode = %o, want 0444", rel, st.Mode().Perm())
+		}
+	}
+
+	// Fresh workspace: checkout must copy (not hardlink), verify, and restore.
+	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
+		t.Fatal(err)
+	}
+	co := mustOK(t, runGVC(t, repo, nil, "checkout"), "checkout")
+	mustContain(t, co.stdout, "2 file(s) checked out", "checkout output")
+	if got := md5File(t, filepath.Join(repo, "data", "a.txt")); got != md5Bytes(alpha) {
+		t.Fatalf("restored a.txt md5 = %s", got)
+	}
+	if got := md5File(t, filepath.Join(repo, "data", "sub", "b.bin")); got != md5Bytes(bin) {
+		t.Fatalf("restored b.bin md5 = %s", got)
+	}
+	wsPath := filepath.Join(repo, "data", "a.txt")
+	cachePath := cacheObjectPath(repo, md5Bytes(alpha))
+	wsInfo, err := os.Stat(wsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(wsInfo, cacheInfo) {
+		t.Fatal("default checkout must copy, not hardlink")
+	}
+	if wsInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("workspace file mode = %o, want 0644", wsInfo.Mode().Perm())
+	}
+	if cacheInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("cache object mode = %o, want 0444", cacheInfo.Mode().Perm())
+	}
+
+	// Editing the workspace file must not corrupt the cache.
+	if err := os.WriteFile(wsPath, []byte("dirty-edit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVC(t, repo, nil, "fsck"), "fsck after workspace edit")
+	// checkout re-materializes the clean copy over the dirty workspace file.
+	mustOK(t, runGVC(t, repo, nil, "checkout"), "checkout after dirty edit")
+	if got := md5File(t, wsPath); got != md5Bytes(alpha) {
+		t.Fatalf("checkout did not restore clean a.txt: %s", got)
+	}
+
+	// Brand-new machine: wipe cache and workspace, pull everything from remote.
+	if err := os.RemoveAll(filepath.Join(repo, ".dvc", "cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
+		t.Fatal(err)
+	}
+	pullRes := mustOK(t, runGVC(t, repo, nil, "pull", "data.dvc"), "pull")
+	mustContain(t, pullRes.stdout, "3 object(s) fetched, 2 file(s) checked out", "pull output")
+	if got := md5File(t, wsPath); got != md5Bytes(alpha) {
+		t.Fatalf("pulled a.txt md5 = %s", got)
+	}
+	if got := md5File(t, filepath.Join(repo, "data", "sub", "b.bin")); got != md5Bytes(bin) {
+		t.Fatalf("pulled b.bin md5 = %s", got)
+	}
+
+	// Cloud status / fsck with flags after targets.
+	stCloud := mustOK(t, runGVC(t, repo, nil, "status", "data.dvc", "--cloud"), "status --cloud")
+	mustContain(t, stCloud.stdout, "cache=true", "status --cloud")
+	mustContain(t, stCloud.stdout, "remote=true", "status --cloud")
+	fsckCloud := mustOK(t, runGVC(t, repo, nil, "fsck", "--cloud"), "fsck --cloud")
+	mustContain(t, fsckCloud.stdout, "OK: 3 object(s) checked", "fsck --cloud")
+
+	// gc: plant an unreferenced object, dry-run, then collect it.
+	orphan := []byte("orphan garbage bytes")
+	orphanHash := md5Bytes(orphan)
+	orphanPath := cacheObjectPath(repo, orphanHash)
+	writeFileMode(t, orphanPath, orphan, 0o444)
+	gcDry := mustOK(t, runGVC(t, repo, nil, "gc", "--dry"), "gc --dry")
+	mustContain(t, gcDry.stdout, "would remove 1 object(s)", "gc --dry")
+	mustContain(t, gcDry.stdout, orphanHash, "gc --dry list")
+	if _, err := os.Stat(orphanPath); err != nil {
+		t.Fatalf("gc --dry must not delete: %v", err)
+	}
+	gcRes := mustOK(t, runGVC(t, repo, nil, "gc"), "gc")
+	mustContain(t, gcRes.stdout, "removed 1 object(s)", "gc")
+	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+		t.Fatalf("orphan survived gc: %v", err)
+	}
+	mustOK(t, runGVC(t, repo, nil, "fsck"), "fsck after gc")
+
+	// Delete a member object from the remote: status --cloud and fsck --cloud
+	// must report it, and push must repair it.
+	alphaHash := md5Bytes(alpha)
+	remoteVictim := filepath.Join(remoteDir, "files", "md5", alphaHash[:2], alphaHash[2:])
+	if err := os.Remove(remoteVictim); err != nil {
+		t.Fatal(err)
+	}
+	stMissing := mustOK(t, runGVC(t, repo, nil, "status", "data.dvc", "--cloud"), "status --cloud missing")
+	mustContain(t, stMissing.stdout, "remote=false", "status --cloud missing")
+	mustContain(t, stMissing.stdout, "missing_remote=1", "status --cloud missing")
+	mustFail(t, runGVC(t, repo, nil, "fsck", "--cloud"), "fsck --cloud missing", "FAILED")
+	repair := mustOK(t, runGVC(t, repo, nil, "push"), "push repair")
+	mustContain(t, repair.stdout, "1 object(s) pushed", "push repair")
+	mustOK(t, runGVC(t, repo, nil, "fsck", "--cloud"), "fsck --cloud repaired")
+
+	// Corrupt a local cache object: fsck and push must fail, pull must heal.
+	writeFileMode(t, cachePath, []byte("corrupted locally"), 0o444)
+	fsckBad := runGVC(t, repo, nil, "fsck")
+	mustFail(t, fsckBad, "fsck corrupt", "FAILED")
+	mustContain(t, fsckBad.stdout, "corrupt-local", "fsck corrupt")
+	mustContain(t, fsckBad.stdout, alphaHash, "fsck corrupt")
+	mustFail(t, runGVC(t, repo, nil, "push"), "push corrupt", "corrupt")
+	heal := mustOK(t, runGVC(t, repo, nil, "pull"), "pull heal")
+	mustContain(t, heal.stdout, "1 object(s) fetched", "pull heal")
+	mustOK(t, runGVC(t, repo, nil, "fsck", "--cloud"), "fsck after heal")
+
+	// remote add -d with a local path, stored in config.local (flags first).
+	backupDir := filepath.Join(root, "backup-store")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVC(t, repo, nil, "remote", "add", "-d", "--local", "backup", backupDir), "remote add")
+	localCfg, err := os.ReadFile(filepath.Join(repo, ".dvc", "config.local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, string(localCfg), `['remote "backup"']`, "config.local")
+	mustContain(t, string(localCfg), "url = "+backupDir, "config.local")
+	listRes := mustOK(t, runGVC(t, repo, nil, "remote", "list"), "remote list")
+	mustContain(t, listRes.stdout, "* backup", "remote list")
+	mustContain(t, listRes.stdout, "  store", "remote list")
+}
+
+// --- flags after positionals work for every command shape ---
+
+func TestE2EFlagPlacement(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	remoteDir := filepath.Join(root, "remote")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, "data", "a.txt"), []byte("flag placement"))
+
+	// --name after the remote URL.
+	mustOK(t, runGVC(t, repo, nil, "init", "s3://bucket/prefix", "--name", "primary", "--endpoint-url", "http://127.0.0.1:1", "--region", "eu-west-1"), "init flags after positional")
+	cfgRaw, err := os.ReadFile(filepath.Join(repo, ".dvc", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := string(cfgRaw)
+	for _, want := range []string{`['remote "primary"']`, "url = s3://bucket/prefix", "endpointurl = http://127.0.0.1:1", "region = eu-west-1"} {
+		mustContain(t, cfg, want, ".dvc/config")
+	}
+
+	// config file can be pointed to local remote too; verify init rejects junk.
+	mustFail(t, runGVC(t, repo, nil, "init", "https://example.com/not-a-drive-link"), "init rejects junk", "unsupported remote URL")
+
+	// add target then flag.
+	writeFile(t, filepath.Join(repo, "other", "b.txt"), []byte("other"))
+	mustOK(t, runGVC(t, repo, nil, "add", "other", "-q"), "add target then -q")
+	if _, err := os.Stat(filepath.Join(repo, "other.dvc")); err != nil {
+		t.Fatalf("other.dvc not written: %v", err)
+	}
+
+	// status target then flag (--cloud requires a working remote, so just
+	// check that local status parses the trailing -q).
+	mustOK(t, runGVC(t, repo, nil, "status", "other.dvc", "-q"), "status target then -q")
+	_ = remoteDir
+}
+
+// --- add guards ---
+
+func TestE2EAddGuards(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVC(t, repo, nil, "init"), "init")
+	writeFile(t, filepath.Join(repo, "data", "a.txt"), []byte("hello"))
+	writeFile(t, filepath.Join(repo, "data", ".git", "HEAD"), []byte("ref\n"))
+	writeFile(t, filepath.Join(repo, "data", ".dvc", "config"), []byte("[core]\n"))
+
+	res := runGVC(t, repo, nil, "add", ".")
+	mustFail(t, res, "add .", "repository root")
+	sibling := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+".dvc")
+	if _, err := os.Stat(sibling); !os.IsNotExist(err) {
+		t.Fatalf("add . wrote pointer outside repo: %s", sibling)
+	}
+
+	outside := filepath.Join(root, "outside")
+	writeFile(t, filepath.Join(outside, "x.txt"), []byte("x"))
+	mustFail(t, runGVC(t, repo, nil, "add", outside), "add outside", "outside")
+
+	mustFail(t, runGVC(t, repo, nil, "add", filepath.Join(repo, ".dvc", "config")), "add .dvc metadata", "metadata")
+
+	// Adding a subtree that contains .git/.dvc only records the real file.
+	addRes := mustOK(t, runGVC(t, repo, nil, "add", "data"), "add data")
+	mustContain(t, addRes.stdout, "added data.dvc", "add data")
+	ptrRaw, err := os.ReadFile(filepath.Join(repo, "data.dvc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, string(ptrRaw), "nfiles: 1", "data.dvc nfiles")
+}
+
+// --- untrusted pointers must not escape the workspace ---
+
+func TestE2ECheckoutRejectsEscapingPaths(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVC(t, repo, nil, "init"), "init")
+
+	payload := []byte("payload")
+	hash := md5Bytes(payload)
+	writeFileMode(t, cacheObjectPath(repo, hash), payload, 0o444)
+
+	// Relative path escaping via pointer `path`.
+	writeFile(t, filepath.Join(repo, "evil.dvc"), []byte(
+		"outs:\n- md5: "+hash+"\n  size: 7\n  hash: md5\n  path: ../escaped-e2e.txt\n"))
+	escaped := filepath.Join(root, "escaped-e2e.txt")
+	mustFail(t, runGVC(t, repo, nil, "checkout", "evil.dvc"), "checkout escaping pointer", "refusing")
+	if _, err := os.Stat(escaped); !os.IsNotExist(err) {
+		t.Fatalf("checkout wrote outside repo: %s", escaped)
+	}
+
+	// Absolute path in pointer.
+	absTarget := filepath.Join(root, "abs-escape-e2e.txt")
+	writeFile(t, filepath.Join(repo, "evil-abs.dvc"), []byte(
+		"outs:\n- md5: "+hash+"\n  size: 7\n  hash: md5\n  path: "+absTarget+"\n"))
+	mustFail(t, runGVC(t, repo, nil, "checkout", "evil-abs.dvc"), "checkout absolute pointer", "absolute")
+	if _, err := os.Stat(absTarget); !os.IsNotExist(err) {
+		t.Fatalf("checkout wrote to absolute path: %s", absTarget)
+	}
+
+	// Escaping relpath inside a .dir manifest.
+	manifest := []byte(`[{"md5": "` + hash + `", "relpath": "../escaped-member-e2e.txt"}]`)
+	dirHash := md5Bytes(manifest) + ".dir"
+	writeFileMode(t, cacheObjectPath(repo, dirHash), manifest, 0o444)
+	writeFile(t, filepath.Join(repo, "evil-dir.dvc"), []byte(
+		"outs:\n- md5: "+dirHash+"\n  size: 7\n  nfiles: 1\n  hash: md5\n  path: assets\n"))
+	escapedMember := filepath.Join(root, "escaped-member-e2e.txt")
+	mustFail(t, runGVC(t, repo, nil, "checkout", "evil-dir.dvc"), "checkout escaping manifest", "refusing")
+	if _, err := os.Stat(escapedMember); !os.IsNotExist(err) {
+		t.Fatalf("checkout wrote escaping manifest member: %s", escapedMember)
+	}
+}
+
+// --- hardlink checkout is opt-in ---
+
+func TestE2EHardlinkOptIn(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	remoteDir := filepath.Join(root, "remote")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("hardlink-me")
+	writeFile(t, filepath.Join(repo, "data", "a.txt"), payload)
+	mustOK(t, runGVC(t, repo, nil, "init", remoteDir), "init")
+	mustOK(t, runGVC(t, repo, nil, "add", "data"), "add")
+
+	ws := filepath.Join(repo, "data", "a.txt")
+	cachePath := cacheObjectPath(repo, md5Bytes(payload))
+
+	// Default: copy.
+	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVC(t, repo, nil, "checkout"), "checkout copy")
+	wsInfo, err := os.Stat(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(wsInfo, cacheInfo) {
+		t.Fatal("default mode must copy")
+	}
+	if cacheInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("cache mode = %o, want 0444 in copy mode", cacheInfo.Mode().Perm())
+	}
+
+	// Opt-in hardlink mode via GVC_CACHE_TYPE.
+	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVC(t, repo, []string{"GVC_CACHE_TYPE=hardlink"}, "checkout"), "checkout hardlink")
+	wsInfo, err = os.Stat(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheInfo, err = os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(wsInfo, cacheInfo) {
+		t.Fatal("hardlink mode must share the cache inode")
+	}
+	if wsInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("hardlink workspace file mode = %o, want 0644", wsInfo.Mode().Perm())
+	}
+}
+
+// --- S3 remote against a local S3-compatible server ---
+
+type s3Stub struct {
+	mu           sync.Mutex
+	objects      map[string][]byte
+	uploads      map[string]map[int][]byte
+	uploadKeys   map[string]string
+	seq          int
+	multipartPut int
+}
+
+func newS3Stub() *s3Stub {
+	return &s3Stub{
+		objects:    make(map[string][]byte),
+		uploads:    make(map[string]map[int][]byte),
+		uploadKeys: make(map[string]string),
+	}
+}
+
+func (s *s3Stub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+		http.Error(w, "missing sigv4", http.StatusForbidden)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/")
+	slash := strings.IndexByte(path, '/')
+	key := ""
+	if slash >= 0 {
+		key = path[slash+1:]
+	}
+	q := r.URL.Query()
+
+	switch {
+	case r.Method == http.MethodGet && q.Get("list-type") == "2":
+		prefix := q.Get("prefix")
+		s.mu.Lock()
+		var keys []string
+		for k := range s.objects {
+			if strings.HasPrefix(k, prefix) {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>`)
+		for _, k := range keys {
+			b.WriteString("<Contents><Key>" + k + "</Key></Contents>")
+		}
+		b.WriteString("</ListBucketResult>")
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(b.String()))
+
+	case r.Method == http.MethodPost && q.Has("uploads"):
+		s.mu.Lock()
+		s.seq++
+		id := "up-" + strconv.Itoa(s.seq)
+		s.uploads[id] = make(map[int][]byte)
+		s.uploadKeys[id] = key
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<?xml version="1.0"?><InitiateMultipartUploadResult><Bucket>mybucket</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, key, id)
+
+	case r.Method == http.MethodPut && q.Has("uploadId"):
+		id := q.Get("uploadId")
+		n, _ := strconv.Atoi(q.Get("partNumber"))
+		body, _ := io.ReadAll(r.Body)
+		s.mu.Lock()
+		_, ok := s.uploads[id]
+		if ok {
+			s.uploads[id][n] = body
+		}
+		s.mu.Unlock()
+		if !ok {
+			http.Error(w, "no such upload", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("ETag", `"`+md5Bytes(body)+`"`)
+		w.WriteHeader(http.StatusOK)
+
+	case r.Method == http.MethodPost && q.Has("uploadId"):
+		id := q.Get("uploadId")
+		s.mu.Lock()
+		parts, ok := s.uploads[id]
+		k := s.uploadKeys[id]
+		if ok {
+			nums := make([]int, 0, len(parts))
+			for n := range parts {
+				nums = append(nums, n)
+			}
+			sort.Ints(nums)
+			var combined []byte
+			for _, n := range nums {
+				combined = append(combined, parts[n]...)
+			}
+			s.objects[k] = combined
+			delete(s.uploads, id)
+			delete(s.uploadKeys, id)
+			s.multipartPut++
+		}
+		s.mu.Unlock()
+		if !ok {
+			http.Error(w, "no such upload", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<?xml version="1.0"?><CompleteMultipartUploadResult><Key>%s</Key><ETag>"etag"</ETag></CompleteMultipartUploadResult>`, k)
+
+	case r.Method == http.MethodDelete && q.Has("uploadId"):
+		s.mu.Lock()
+		delete(s.uploads, q.Get("uploadId"))
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+
+	case r.Method == http.MethodPut:
+		body, _ := io.ReadAll(r.Body)
+		s.mu.Lock()
+		s.objects[key] = body
+		s.mu.Unlock()
+		w.Header().Set("ETag", `"`+md5Bytes(body)+`"`)
+		w.WriteHeader(http.StatusOK)
+
+	case r.Method == http.MethodHead:
+		s.mu.Lock()
+		data, ok := s.objects[key]
+		s.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+
+	case r.Method == http.MethodGet:
+		s.mu.Lock()
+		data, ok := s.objects[key]
+		s.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+
+	default:
+		http.Error(w, "unsupported", http.StatusNotImplemented)
+	}
+}
+
+func TestE2ES3RemoteRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := newS3Stub()
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+	s3Env := []string{"AWS_ACCESS_KEY_ID=test", "AWS_SECRET_ACCESS_KEY=test"}
+
+	small := []byte("hello s3 remote")
+	big := bytes.Repeat([]byte("0123456789abcdef"), 17*1024*1024/16) // >16 MiB -> multipart
+	writeFile(t, filepath.Join(repo, "data", "small.txt"), small)
+	writeFile(t, filepath.Join(repo, "data", "big.bin"), big)
+
+	// Regression: endpoint flags AFTER the positional s3 URL must be honoured
+	// (previously silently dropped and requests went to real AWS).
+	mustOK(t, runGVC(t, repo, s3Env, "init", "s3://mybucket/prefix",
+		"--endpoint-url", srv.URL, "--region", "us-east-1", "--name", "origin"), "init s3")
+	cfgRaw, err := os.ReadFile(filepath.Join(repo, ".dvc", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := string(cfgRaw)
+	for _, want := range []string{
+		"url = s3://mybucket/prefix",
+		"endpointurl = " + srv.URL,
+		"region = us-east-1",
+	} {
+		mustContain(t, cfg, want, ".dvc/config")
+	}
+
+	mustOK(t, runGVC(t, repo, s3Env, "add", "data"), "add s3")
+	pushRes := mustOK(t, runGVC(t, repo, s3Env, "push", "data.dvc", "-j", "2"), "push s3")
+	mustContain(t, pushRes.stdout, "3 object(s) pushed", "push s3")
+
+	stub.mu.Lock()
+	objCount := len(stub.objects)
+	mpCount := stub.multipartPut
+	var keys []string
+	for k := range stub.objects {
+		keys = append(keys, k)
+	}
+	stub.mu.Unlock()
+	if objCount != 3 {
+		t.Fatalf("remote has %d objects, want 3: %v", objCount, keys)
+	}
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "prefix/files/md5/") {
+			t.Fatalf("unexpected remote key %q (want prefix/files/md5/...)", k)
+		}
+	}
+	if mpCount == 0 {
+		t.Fatal("17 MiB object did not exercise the multipart upload path")
+	}
+
+	// check / list-url against the stub.
+	checkRes := mustOK(t, runGVC(t, repo, s3Env, "check"), "check s3")
+	mustContain(t, checkRes.stdout, "OK: s3://mybucket/prefix", "check s3")
+	listRes := mustOK(t, runGVC(t, repo, s3Env, "list-url"), "list-url s3")
+	mustContain(t, listRes.stdout, "prefix/files/md5/", "list-url s3")
+
+	// Wipe local state and pull everything back.
+	if err := os.RemoveAll(filepath.Join(repo, ".dvc", "cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
+		t.Fatal(err)
+	}
+	pullRes := mustOK(t, runGVC(t, repo, s3Env, "pull", "data.dvc"), "pull s3")
+	mustContain(t, pullRes.stdout, "3 object(s) fetched, 2 file(s) checked out", "pull s3")
+	if got := md5File(t, filepath.Join(repo, "data", "small.txt")); got != md5Bytes(small) {
+		t.Fatalf("small.txt md5 = %s", got)
+	}
+	if got := md5File(t, filepath.Join(repo, "data", "big.bin")); got != md5Bytes(big) {
+		t.Fatalf("big.bin md5 = %s", got)
+	}
+	mustOK(t, runGVC(t, repo, s3Env, "fsck", "--cloud"), "fsck --cloud s3")
+}
