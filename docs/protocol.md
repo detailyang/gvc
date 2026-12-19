@@ -1,0 +1,111 @@
+# gvc Protocol Specification
+
+This document specifies the storage layout, metadata formats, and external `credential_helper` contract implemented by `gvc`.
+
+## 1. DVC 3.x Storage Protocol Compatibility
+
+`gvc` is designed to interoperate seamlessly with existing DVC 3.x repositories without re-uploading or rewriting existing objects.
+
+### 1.1 Object Addressing (Local Cache & Remotes)
+
+All content-addressed objects use MD5 hashes:
+
+- **Single file**: `<32-hex>` stored at `files/md5/<first-2-hex>/<remaining-30-hex>`
+- **Directory manifest**: `<32-hex>.dir` stored at `files/md5/<first-2-hex>/<remaining-30-hex>.dir`
+
+When reading from a remote, `gvc` checks the DVC 3.x layout (`files/md5/<2>/<30>[.dir]`) first and transparently falls back to the legacy DVC 2.x layout (`<2>/<30>[.dir]`) if not found. All writes use the DVC 3.x layout.
+
+### 1.2 Directory Manifest (`.dir`) Serialization
+
+Directory manifests are serialized identically to DVC 3.x so the manifest MD5 matches bit-for-bit:
+
+- JSON array of objects, sorted ascending by `relpath` (POSIX `/` separators)
+- Keys ordered alphabetically (`"md5"`, then `"relpath"`)
+- Separators: `", "` between elements/fields, `": "` between keys and values (matching Python `json.dumps(..., sort_keys=True)`)
+- **No trailing newline**
+
+Example:
+
+```json
+[{"md5": "d0bbd57123d0be3bea0155871b02b542", "relpath": "a.bin"}, {"md5": "44e8a855bb2b246c57905e0391935141", "relpath": "sub/b.bin"}]
+```
+
+### 1.3 Pointer Files (`*.dvc`)
+
+```yaml
+outs:
+- md5: 693ea35ee1b959b5f7e260d593e12fbf.dir
+  size: 36219275
+  nfiles: 5
+  hash: md5
+  path: release
+```
+
+### 1.4 Configuration Precedence
+
+Configuration files are merged in ascending precedence order:
+
+1. `~/.config/gvc/config` (user global)
+2. `.dvc/config` (repository shared)
+3. `.gvc/config` (repository shared, optional)
+4. `.dvc/config.local` (machine-local, gitignored)
+5. `.gvc/config.local` (machine-local, gitignored)
+
+## 2. External `credential_helper` Protocol (v1)
+
+To keep `gvc` completely vendor-neutral, any secret manager or custom script can supply credentials by printing a JSON object to `stdout` and exiting with status `0`.
+
+### 2.1 Environment Variables Provided by `gvc`
+
+- `GVC_PROTOCOL_VERSION=1`
+- `GVC_REMOTE_NAME=<name>`
+- `GVC_REMOTE_URL=<url>`
+- `GVC_REMOTE_SCHEME=gdrive|s3`
+
+### 2.2 Google Drive (`gdrive://`) JSON Output
+
+Any of the following three shapes is accepted:
+
+**Direct short-lived access token:**
+
+```json
+{
+  "access_token": "ya29....",
+  "expires_at": "2026-12-19T12:00:00Z"
+}
+```
+
+**Google Service Account key:**
+
+```json
+{
+  "type": "service_account",
+  "client_email": "bot@project.iam.gserviceaccount.com",
+  "private_key": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n",
+  "token_uri": "https://oauth2.googleapis.com/token"
+}
+```
+
+**OAuth2 refresh credentials:**
+
+```json
+{
+  "client_id": "123456.apps.googleusercontent.com",
+  "client_secret": "GOCSPX-...",
+  "refresh_token": "1//..."
+}
+```
+
+### 2.3 S3-Compatible Storage (`s3://`) JSON Output
+
+```json
+{
+  "access_key_id": "AKIA...",
+  "secret_access_key": "...",
+  "session_token": "",
+  "endpoint_url": "https://<account>.r2.cloudflarestorage.com",
+  "region": "auto"
+}
+```
+
+(`aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, and `endpointurl` aliases are also accepted.)
