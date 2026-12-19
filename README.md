@@ -1,5 +1,10 @@
 # gvc
 
+[![CI](https://github.com/detailyang/gvc/actions/workflows/ci.yml/badge.svg)](https://github.com/detailyang/gvc/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/detailyang/gvc)](https://github.com/detailyang/gvc/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/go-1.24%2B-00ADD8.svg)](go.mod)
+
 **gvc** is a fast, single-binary, zero-dependency Go implementation of the core asset versioning layer of [DVC](https://dvc.org/) — built as a drop-in replacement for teams who want versioned large files in Git without a Python runtime, virtualenv overhead, or per-machine OAuth ceremony.
 
 - **100% DVC 3.x storage protocol compatible**: Uses `.gvc/` for repository config, local cache, and sealed credentials while keeping `.dvc` pointer files, `.dir` manifests (bit-for-bit identical MD5), and `files/md5/<2>/<30>` object storage layouts 100% compatible with DVC 3.x remotes.

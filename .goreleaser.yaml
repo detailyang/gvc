@@ -5,7 +5,7 @@ project_name: gvc
 before:
   hooks:
     - go vet ./...
-    - go test -race ./...
+    - go test -race -count=1 ./...
 
 builds:
   - id: gvc
@@ -18,16 +18,12 @@ builds:
     goos:
       - linux
       - darwin
-      - windows
     goarch:
       - amd64
       - arm64
 
 archives:
   - formats: [tar.gz]
-    format_overrides:
-      - goos: windows
-        formats: [zip]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:

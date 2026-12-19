@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-20
+
 ### Added
 - Pure-Go, zero-dependency CLI using `.gvc/` for repository config, local cache, and sealed credentials while keeping DVC 3.x storage compatibility (`files/md5/<2>/<30>`, `.dir` manifests, `*.dvc` pointers).
 - Interactive `gvc init` provider wizard (`gdrive://`, `s3://`, local directory, or none) with Google Drive folder URL auto-normalization.
