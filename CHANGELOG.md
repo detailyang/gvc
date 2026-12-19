@@ -7,15 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+### Changed
+- Standardized exclusively on `gvc` naming across packages (`internal/gvc`), pointer files (`*.gvc`), environment variables (`GVC_*`), CLI output, tests, and documentation while keeping the content-addressed `files/md5/<2>/<30>[.dir]` object layout.
+- Removed legacy environment variable aliases and standardized all pointer files on `*.gvc`.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
-- Pure-Go, zero-dependency CLI using `.gvc/` for repository config, local cache, and sealed credentials while keeping DVC 3.x storage compatibility (`files/md5/<2>/<30>`, `.dir` manifests, `*.dvc` pointers).
+- Pure-Go, zero-dependency CLI using `.gvc/` for repository config, local cache, and sealed credentials, with `*.gvc` pointer files and content-addressed `files/md5/<2>/<30>[.dir]` storage.
 - Interactive `gvc init` provider wizard (`gdrive://`, `s3://`, local directory, or none) with Google Drive folder URL auto-normalization.
 - Project-embedded encrypted credentials (`.gvc/credentials.enc`) using AES-256-GCM envelope encryption, PBKDF2-HMAC-SHA256 passphrases, HKDF-SHA256 CI master keys (`gvc-key-...`), and optional X25519 SSH key wrapping.
 - Password-first developer UX: `gvc auth seal`, once-only inline TTY unlock on `gvc pull`/`push`, `gvc auth unlock`, `gvc auth export`, `gvc auth grant`, `gvc auth recipients`, and CI fail-fast with `GVC_PASSWORD` / `GVC_KEY` / `GVC_SSH_KEY`.
 - Google Drive (`gdrive://`) API v3 backend with multipart and resumable uploads, Shared Drive support, and automatic rate-limit retry/backoff.
 - S3-compatible (`s3://`) backend with pure-Go AWS Signature Version 4 signing and multipart uploads (AWS S3, Cloudflare R2, MinIO), plus local directory remote backend.
 - Integrity and maintenance tooling: copy-by-default immutable (`0444`) cache with opt-in hardlinks, checkout path-traversal protection, `gvc fsck [--cloud]`, and `gvc gc [--dry]`.
-- Automatic proxy resolution (`--proxy`, `GVC_PROXY`/`DVC_PROXY`, `HTTPS_PROXY`/`HTTP_PROXY`, macOS `scutil --proxy`) with pre-flight reachability probing.
+- Automatic proxy resolution (`--proxy`, `GVC_PROXY`, `HTTPS_PROXY`/`HTTP_PROXY`, macOS `scutil --proxy`) with pre-flight reachability probing.
 - Comprehensive unit and end-to-end (`e2e/`) test suite covering local, S3, sealed credentials, CI fail-fast, credential helpers, shared caches, and integrity checks.

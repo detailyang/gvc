@@ -25,7 +25,7 @@ const (
 	s3PartBytes         = 16 * 1024 * 1024 // 16 MiB
 )
 
-// S3 implements the DVC 3.x S3-compatible storage protocol (AWS S3, Cloudflare R2, MinIO)
+// S3 implements the S3-compatible storage backend (AWS S3, Cloudflare R2, MinIO)
 // using pure Go AWS Signature Version 4 (zero SDK dependency bloat).
 //
 //	s3://<bucket>[/optional/prefix]
@@ -96,7 +96,7 @@ func (s *S3) URL() string        { return s.rawURL }
 func (s *S3) AuthSource() string { return s.creds.Source }
 
 func (s *S3) objectKey(hash string, legacy bool) (string, error) {
-	p, name, err := dvc3ObjectPath(hash)
+	p, name, err := casObjectPath(hash)
 	if err != nil {
 		return "", err
 	}

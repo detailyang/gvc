@@ -80,7 +80,7 @@ func TestS3PutExistsGetList(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s3, err := NewS3("s3://mybucket/dvc", &auth.S3Credentials{
+	s3, err := NewS3("s3://mybucket/gvc", &auth.S3Credentials{
 		AccessKeyID:     "AKIAEXAMPLE",
 		SecretAccessKey: "SECRETEXAMPLE",
 		EndpointURL:     srv.URL,
@@ -91,7 +91,7 @@ func TestS3PutExistsGetList(t *testing.T) {
 		t.Fatalf("NewS3: %v", err)
 	}
 
-	payload := []byte("hello dvc s3 protocol")
+	payload := []byte("hello gvc s3 protocol")
 	sum := md5.Sum(payload)
 	hash := hex.EncodeToString(sum[:])
 
@@ -121,7 +121,7 @@ func TestS3PutExistsGetList(t *testing.T) {
 	if err != nil || len(keys) != 1 {
 		t.Fatalf("List: keys=%v err=%v", keys, err)
 	}
-	wantKey := "dvc/files/md5/" + hash[:2] + "/" + hash[2:]
+	wantKey := "gvc/files/md5/" + hash[:2] + "/" + hash[2:]
 	if keys[0] != wantKey {
 		t.Fatalf("unexpected S3 key: got %q, want %q", keys[0], wantKey)
 	}
@@ -137,7 +137,7 @@ func TestGDriveTokenAndPutGet(t *testing.T) {
 	}
 	var mu sync.Mutex
 	nodes := map[string]*node{
-		"root-folder": {id: "root-folder", name: "demo-dvc-assets", mimeType: gdriveFolderMIME},
+		"root-folder": {id: "root-folder", name: "demo-gvc-assets", mimeType: gdriveFolderMIME},
 	}
 	seq := 0
 	nextID := func() string {
@@ -263,7 +263,7 @@ func TestGDriveTokenAndPutGet(t *testing.T) {
 		t.Fatalf("Check: %v", err)
 	}
 
-	payload := []byte("hello gdrive dvc3")
+	payload := []byte("hello gdrive cas")
 	sum := md5.Sum(payload)
 	hash := hex.EncodeToString(sum[:])
 

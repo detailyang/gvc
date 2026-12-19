@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-// Store manages the DVC 3.x-compatible content-addressed local cache:
+// Store manages the content-addressed local cache:
 // <root>/files/md5/<2-hex>/<30-hex>[.dir]
 type Store struct {
 	Root string
@@ -24,7 +24,7 @@ type Store struct {
 	Hardlink bool
 }
 
-// SetType configures the checkout strategy from a DVC-style comma list
+// SetType configures the checkout strategy from a comma-separated list
 // (e.g. "reflink,copy" or "hardlink"). Only "hardlink" changes behaviour;
 // everything else selects the safe copy default.
 func (s *Store) SetType(spec string) {
@@ -51,7 +51,7 @@ func Open(repoRoot, cacheDir string) *Store {
 	return &Store{Root: cacheDir}
 }
 
-// ObjectPath returns the DVC 3.x cache file path for an MD5 hash (or <md5>.dir).
+// ObjectPath returns the canonical cache file path for an MD5 hash (or <md5>.dir).
 func (s *Store) ObjectPath(hash string) (string, error) {
 	clean := strings.TrimSpace(hash)
 	rawHex := strings.TrimSuffix(clean, ".dir")
@@ -61,7 +61,7 @@ func (s *Store) ObjectPath(hash string) (string, error) {
 	return filepath.Join(s.Root, "files", "md5", clean[:2], clean[2:]), nil
 }
 
-// LegacyObjectPath returns the DVC 2.x cache path (<root>/<2-hex>/<30-hex>).
+// LegacyObjectPath returns the legacy flat cache path (<root>/<2-hex>/<30-hex>).
 func (s *Store) LegacyObjectPath(hash string) (string, error) {
 	clean := strings.TrimSpace(hash)
 	rawHex := strings.TrimSuffix(clean, ".dir")
@@ -71,7 +71,7 @@ func (s *Store) LegacyObjectPath(hash string) (string, error) {
 	return filepath.Join(s.Root, clean[:2], clean[2:]), nil
 }
 
-// Lookup returns the existing cache file path (checking DVC 3.x first, then legacy 2.x).
+// Lookup returns the existing cache file path (checking files/md5 first, then legacy flat layout).
 func (s *Store) Lookup(hash string) (string, bool, error) {
 	p, err := s.ObjectPath(hash)
 	if err != nil {
@@ -321,8 +321,8 @@ type Object struct {
 	Size int64
 }
 
-// Walk visits every object file in the cache, covering both the DVC 3.x layout
-// (files/md5/<2>/<30>) and the legacy DVC 2.x layout (<2>/<30>). Temporary
+// Walk visits every object file in the cache, covering both the canonical layout
+// (files/md5/<2>/<30>) and the legacy flat layout (<2>/<30>). Temporary
 // files and unknown entries are skipped.
 func (s *Store) Walk(fn func(Object) error) error {
 	if err := walkObjectLayout(filepath.Join(s.Root, "files", "md5"), fn); err != nil {

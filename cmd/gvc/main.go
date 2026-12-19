@@ -16,8 +16,8 @@ import (
 
 	"github.com/detailyang/gvc/internal/auth"
 	"github.com/detailyang/gvc/internal/cache"
-	"github.com/detailyang/gvc/internal/dvc"
 	"github.com/detailyang/gvc/internal/engine"
+	"github.com/detailyang/gvc/internal/gvc"
 	"github.com/detailyang/gvc/internal/proxy"
 	"github.com/detailyang/gvc/internal/remote"
 	"github.com/detailyang/gvc/internal/seal"
@@ -129,7 +129,7 @@ func startDir(gf globalFlags) (string, error) {
 }
 
 // parseArgs parses flags even when they appear after positional arguments,
-// DVC-style (`gvc init s3://bucket --endpoint-url ...`). Go's flag package
+// (`gvc init s3://bucket --endpoint-url ...`). Go's flag package
 // stops at the first non-flag argument, which silently dropped such options.
 func parseArgs(fs *flag.FlagSet, args []string) error {
 	var flags, positional []string
@@ -176,7 +176,7 @@ func parseArgs(fs *flag.FlagSet, args []string) error {
 
 // cacheType resolves the checkout strategy: GVC_CACHE_TYPE is overridden by
 // [cache] type from repo config when set.
-func cacheType(cfg *dvc.Config) string {
+func cacheType(cfg *gvc.Config) string {
 	t := strings.TrimSpace(os.Getenv("GVC_CACHE_TYPE"))
 	if cfg != nil && strings.TrimSpace(cfg.Cache.Type) != "" {
 		t = strings.TrimSpace(cfg.Cache.Type)
@@ -190,7 +190,7 @@ func supportedRemoteURL(raw string) bool {
 }
 
 // addCommonFlags registers the global flags on a subcommand FlagSet so they
-// can also be given after the subcommand (e.g. `gvc status x.dvc -q`).
+// can also be given after the subcommand (e.g. `gvc status x.gvc -q`).
 func addCommonFlags(fs *flag.FlagSet, gf *globalFlags) {
 	fs.StringVar(&gf.remoteName, "r", gf.remoteName, "remote name")
 	fs.StringVar(&gf.remoteName, "remote", gf.remoteName, "remote name")
@@ -201,16 +201,16 @@ func addCommonFlags(fs *flag.FlagSet, gf *globalFlags) {
 	fs.BoolVar(&gf.quiet, "q", gf.quiet, "suppress non-error status output")
 }
 
-func openLocalEngine(gf globalFlags) (*engine.Engine, *dvc.Config, error) {
+func openLocalEngine(gf globalFlags) (*engine.Engine, *gvc.Config, error) {
 	dir, err := startDir(gf)
 	if err != nil {
 		return nil, nil, err
 	}
-	root, err := dvc.FindRepoRoot(dir)
+	root, err := gvc.FindRepoRoot(dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	cfg, err := dvc.LoadConfig(root)
+	cfg, err := gvc.LoadConfig(root)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -228,7 +228,7 @@ func openLocalEngine(gf globalFlags) (*engine.Engine, *dvc.Config, error) {
 	return eng, cfg, nil
 }
 
-func attachRemote(ctx context.Context, eng *engine.Engine, cfg *dvc.Config, gf globalFlags) error {
+func attachRemote(ctx context.Context, eng *engine.Engine, cfg *gvc.Config, gf globalFlags) error {
 	rc, err := cfg.DefaultRemote(gf.remoteName)
 	if err != nil {
 		return err
@@ -292,14 +292,14 @@ func cmdInit(gf globalFlags, args []string) error {
 		}
 	}
 
-	var rc *dvc.RemoteConfig
+	var rc *gvc.RemoteConfig
 	prompted := false
 	if fs.NArg() > 0 {
-		rawURL := dvc.NormalizeRemoteURL(fs.Arg(0))
+		rawURL := gvc.NormalizeRemoteURL(fs.Arg(0))
 		if !supportedRemoteURL(rawURL) {
 			return fmt.Errorf("unsupported remote URL %q (expected gdrive://<folder_id>, a Google Drive folder URL, s3://<bucket>, or a local directory path)", fs.Arg(0))
 		}
-		rc = &dvc.RemoteConfig{
+		rc = &gvc.RemoteConfig{
 			Name:             *remoteName,
 			URL:              rawURL,
 			EndpointURL:      *endpoint,
@@ -330,7 +330,7 @@ func cmdInit(gf globalFlags, args []string) error {
 	}
 
 	if rc != nil {
-		if err := dvc.WriteRemoteConfig(cfgPath, true, rc); err != nil {
+		if err := gvc.WriteRemoteConfig(cfgPath, true, rc); err != nil {
 			return err
 		}
 		if !gf.quiet {
@@ -1151,7 +1151,7 @@ func cmdStatus(gf globalFlags, args []string) error {
 		return err
 	}
 	if len(items) == 0 {
-		fmt.Println("No .dvc files found.")
+		fmt.Println("No .gvc files found.")
 		return nil
 	}
 	for _, it := range items {
@@ -1338,9 +1338,9 @@ func cmdRemote(gf globalFlags, args []string) error {
 		if fs.NArg() < 2 {
 			return errors.New("usage: gvc remote add [-d] [--local] [--credential-helper <cmd>] <name> <url>")
 		}
-		rc := &dvc.RemoteConfig{
+		rc := &gvc.RemoteConfig{
 			Name:             fs.Arg(0),
-			URL:              dvc.NormalizeRemoteURL(fs.Arg(1)),
+			URL:              gvc.NormalizeRemoteURL(fs.Arg(1)),
 			EndpointURL:      *endpoint,
 			Region:           *region,
 			CredentialHelper: *credHelper,
@@ -1352,7 +1352,7 @@ func cmdRemote(gf globalFlags, args []string) error {
 		if *local {
 			cfgFile = filepath.Join(eng.RepoRoot, ".gvc", "config.local")
 		}
-		return dvc.WriteRemoteConfig(cfgFile, *def, rc)
+		return gvc.WriteRemoteConfig(cfgFile, *def, rc)
 	default:
 		return fmt.Errorf("unknown remote subcommand %q", args[0])
 	}
@@ -1381,7 +1381,7 @@ func cmdDoctor(gf globalFlags) error {
 }
 
 func printUsage() {
-	fmt.Print(`gvc — fast, single-binary, DVC-compatible asset version control in Go
+	fmt.Print(`gvc — fast, single-binary, zero-dependency asset version control in Go
 
 Usage:
   gvc [global flags] <command> [args...]
@@ -1391,21 +1391,21 @@ Commands:
                              without a URL on a TTY (or with -i / --provider <gdrive|s3|local|none>)
                              it prompts for the storage provider and remote details
   auth <cmd>                 Manage auth: seal, unlock, export, grant, recipients, login, status, logout
-  add <path>...              Hash files/dirs into CAS cache and write .dvc pointers
-  push [target.dvc...]       Upload tracked objects to remote (gdrive://, s3://, local)
-  pull [target.dvc...]       Fetch objects from remote and checkout to workspace
-  fetch [target.dvc...]      Download objects into local cache without checkout
-  checkout [target.dvc...]   Materialize cached objects into workspace
+  add <path>...              Hash files/dirs into CAS cache and write .gvc pointers
+  push [target.gvc...]       Upload tracked objects to remote (gdrive://, s3://, local)
+  pull [target.gvc...]       Fetch objects from remote and checkout to workspace
+  fetch [target.gvc...]      Download objects into local cache without checkout
+  checkout [target.gvc...]   Materialize cached objects into workspace
   status [--cloud] [target]  Show cache and optional remote sync status
   fsck [--cloud] [target]    Verify cache/remote object integrity (full MD5 check)
-  gc [--dry] [target]        Remove cache objects unreferenced by .dvc pointers
+  gc [--dry] [target]        Remove cache objects unreferenced by .gvc pointers
   check                      Verify remote connectivity and auth (read-only)
   list-url [remote://name]   List top-level entries on the remote
   remote <list|add>          List or configure remotes
   doctor                     Show repo, cache, remote, and proxy diagnostics
   version                    Print version
 
-Flags may appear before or after positional arguments (DVC-style).
+Flags may appear before or after positional arguments.
 
 Global Flags:
   -r, --remote <name>        Remote name (default: [core] remote)
@@ -1418,6 +1418,6 @@ Global Flags:
 Environment:
   GVC_CACHE_DIR              Shared CAS cache directory across worktrees
   GVC_CACHE_TYPE             copy (default) or hardlink checkout mode
-  GVC_PROXY / DVC_PROXY      Explicit proxy URL
+  GVC_PROXY                  Explicit proxy URL
 `)
 }

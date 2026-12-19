@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/detailyang/gvc/internal/dvc"
+	"github.com/detailyang/gvc/internal/gvc"
 	"github.com/detailyang/gvc/internal/seal"
 )
 
@@ -43,15 +43,15 @@ type S3Credentials struct {
 
 // ResolveGDrive resolves Google Drive credentials using standard, vendor-neutral sources:
 //  1. GVC_GDRIVE_ACCESS_TOKEN (direct short-lived bearer token)
-//  2. GDRIVE_CREDENTIALS_DATA (DVC-compatible JSON: service_account, OAuth refresh, or access_token)
+//  2. GDRIVE_CREDENTIALS_DATA (JSON: service_account, OAuth refresh, or access_token)
 //  3. Service Account JSON (GVC_GDRIVE_SERVICE_ACCOUNT_JSON, remote.gdrive_service_account_json_file_path, or GOOGLE_APPLICATION_CREDENTIALS)
-//  4. GVC_GDRIVE_REFRESH_TOKEN / DVC_GDRIVE_REFRESH_TOKEN (+ CLIENT_ID/SECRET)
+//  4. GVC_GDRIVE_REFRESH_TOKEN (+ GVC_GDRIVE_CLIENT_ID/SECRET)
 //  5. External credential_helper (remote.credential_helper or GVC_CREDENTIAL_HELPER)
 //  6. Google Application Default Credentials (~/.config/gcloud/application_default_credentials.json)
 //  7. Local cached credentials (gdrive_user_credentials_file, ~/.config/gvc/gdrive/<profile>.json, or legacy pydrive2fs cache)
-func ResolveGDrive(ctx context.Context, remote *dvc.RemoteConfig) (*GDriveCredentials, error) {
+func ResolveGDrive(ctx context.Context, remote *gvc.RemoteConfig) (*GDriveCredentials, error) {
 	if remote == nil {
-		remote = &dvc.RemoteConfig{}
+		remote = &gvc.RemoteConfig{}
 	}
 
 	// 1. Direct bearer token
@@ -62,7 +62,7 @@ func ResolveGDrive(ctx context.Context, remote *dvc.RemoteConfig) (*GDriveCreden
 		}, nil
 	}
 
-	// 2. GDRIVE_CREDENTIALS_DATA (100% DVC compatible; supports OAuth JSON, service_account JSON, or access_token JSON)
+	// 2. GDRIVE_CREDENTIALS_DATA (supports OAuth JSON, service_account JSON, or access_token JSON)
 	if raw := strings.TrimSpace(os.Getenv("GDRIVE_CREDENTIALS_DATA")); raw != "" {
 		return parseGDriveJSON([]byte(raw), remote, "env:GDRIVE_CREDENTIALS_DATA")
 	}
@@ -78,14 +78,14 @@ func ResolveGDrive(ctx context.Context, remote *dvc.RemoteConfig) (*GDriveCreden
 		return parseGDriveFile(p, remote, "env:GOOGLE_APPLICATION_CREDENTIALS")
 	}
 
-	// 4. GVC_GDRIVE_REFRESH_TOKEN / DVC_GDRIVE_REFRESH_TOKEN
-	for _, envName := range []string{"GVC_GDRIVE_REFRESH_TOKEN", "DVC_GDRIVE_REFRESH_TOKEN"} {
+	// 4. GVC_GDRIVE_REFRESH_TOKEN
+	for _, envName := range []string{"GVC_GDRIVE_REFRESH_TOKEN"} {
 		raw := strings.TrimSpace(os.Getenv(envName))
 		if raw == "" {
 			continue
 		}
-		cid := firstNonEmpty(os.Getenv("GVC_GDRIVE_CLIENT_ID"), os.Getenv("DVC_GDRIVE_CLIENT_ID"), remote.GDriveClientID)
-		sec := firstNonEmpty(os.Getenv("GVC_GDRIVE_CLIENT_SECRET"), os.Getenv("DVC_GDRIVE_CLIENT_SECRET"), remote.GDriveClientSecret)
+		cid := firstNonEmpty(os.Getenv("GVC_GDRIVE_CLIENT_ID"), remote.GDriveClientID)
+		sec := firstNonEmpty(os.Getenv("GVC_GDRIVE_CLIENT_SECRET"), remote.GDriveClientSecret)
 		if strings.HasPrefix(raw, "{") {
 			creds, err := parseGDriveJSON([]byte(raw), remote, "env:"+envName)
 			if err != nil {
@@ -152,9 +152,9 @@ func ResolveGDrive(ctx context.Context, remote *dvc.RemoteConfig) (*GDriveCreden
 //  2. External credential_helper (remote.credential_helper or GVC_CREDENTIAL_HELPER)
 //  3. Shared AWS credentials file (~/.aws/credentials or AWS_SHARED_CREDENTIALS_FILE)
 //  4. Remote config fields (access_key_id / secret_access_key)
-func ResolveS3(ctx context.Context, remote *dvc.RemoteConfig) (*S3Credentials, error) {
+func ResolveS3(ctx context.Context, remote *gvc.RemoteConfig) (*S3Credentials, error) {
 	if remote == nil {
-		remote = &dvc.RemoteConfig{}
+		remote = &gvc.RemoteConfig{}
 	}
 
 	// 1. Standard AWS environment variables
@@ -256,7 +256,7 @@ func ResolveS3(ctx context.Context, remote *dvc.RemoteConfig) (*S3Credentials, e
 	return nil, errors.New("no S3 credentials found; commit .gvc/credentials.enc (`gvc auth seal`), set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or run `gvc auth login s3`")
 }
 
-func resolveGDriveFromSealed(remote *dvc.RemoteConfig) (*GDriveCredentials, error) {
+func resolveGDriveFromSealed(remote *gvc.RemoteConfig) (*GDriveCredentials, error) {
 	payload, _, _, source, err := seal.AutoUnsealOrPrompt(remote.RepoRoot)
 	if err != nil {
 		return nil, err
@@ -272,7 +272,7 @@ func resolveGDriveFromSealed(remote *dvc.RemoteConfig) (*GDriveCredentials, erro
 	return parseGDriveJSON(raw, remote, source)
 }
 
-func resolveS3FromSealed(remote *dvc.RemoteConfig) (*S3Credentials, error) {
+func resolveS3FromSealed(remote *gvc.RemoteConfig) (*S3Credentials, error) {
 	payload, _, _, source, err := seal.AutoUnsealOrPrompt(remote.RepoRoot)
 	if err != nil {
 		return nil, err
@@ -320,14 +320,14 @@ func lookupSealedRemote(payload *seal.Payload, name, scheme string) (seal.Remote
 	return seal.RemoteEntry{}, false
 }
 
-func parseGDriveInputOrFile(val string, remote *dvc.RemoteConfig, source string) (*GDriveCredentials, error) {
+func parseGDriveInputOrFile(val string, remote *gvc.RemoteConfig, source string) (*GDriveCredentials, error) {
 	if strings.HasPrefix(val, "{") {
 		return parseGDriveJSON([]byte(val), remote, source)
 	}
 	return parseGDriveFile(val, remote, source)
 }
 
-func parseGDriveFile(path string, remote *dvc.RemoteConfig, source string) (*GDriveCredentials, error) {
+func parseGDriveFile(path string, remote *gvc.RemoteConfig, source string) (*GDriveCredentials, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read Google Drive credentials (%s: %s): %w", source, path, err)
@@ -335,7 +335,7 @@ func parseGDriveFile(path string, remote *dvc.RemoteConfig, source string) (*GDr
 	return parseGDriveJSON(data, remote, source)
 }
 
-func parseGDriveJSON(raw []byte, remote *dvc.RemoteConfig, source string) (*GDriveCredentials, error) {
+func parseGDriveJSON(raw []byte, remote *gvc.RemoteConfig, source string) (*GDriveCredentials, error) {
 	var envelope struct {
 		Type         string `json:"type"`
 		AccessToken  string `json:"access_token"`
@@ -399,7 +399,7 @@ func parseGDriveJSON(raw []byte, remote *dvc.RemoteConfig, source string) (*GDri
 	return nil, fmt.Errorf("Google Drive credentials (%s) must contain a service_account key, access_token, or client_id+client_secret+refresh_token", source)
 }
 
-func runCredentialHelper(ctx context.Context, helper string, remote *dvc.RemoteConfig, scheme string) ([]byte, error) {
+func runCredentialHelper(ctx context.Context, helper string, remote *gvc.RemoteConfig, scheme string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "sh", "-c", helper)
 	cmd.Env = append(os.Environ(),
 		"GVC_PROTOCOL_VERSION=1",
@@ -416,7 +416,7 @@ func runCredentialHelper(ctx context.Context, helper string, remote *dvc.RemoteC
 	return stdout.Bytes(), nil
 }
 
-func localGDriveCacheCandidates(remote *dvc.RemoteConfig) []string {
+func localGDriveCacheCandidates(remote *gvc.RemoteConfig) []string {
 	var paths []string
 	if remote.GDriveUserCredsFile != "" {
 		paths = append(paths, remote.GDriveUserCredsFile)

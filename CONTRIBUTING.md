@@ -5,7 +5,7 @@ Thank you for your interest in contributing to **gvc**!
 ## Design Principles
 
 1. **Zero external Go dependencies**: `gvc` builds strictly with the Go standard library so it remains fast to compile, easy to audit, and trivial to distribute as a single static binary. Please avoid adding third-party `go.mod` dependencies unless there is a compelling reason discussed in an issue first.
-2. **Bit-for-bit DVC 3.x protocol compatibility**: Any change to `.dvc` pointer parsing/writing, `.dir` manifest serialization, or `files/md5/<2>/<30>` object layout must preserve 100% interoperability with DVC 3.x.
+2. **Stable content-addressed storage protocol**: Any change to `.gvc` pointer parsing/writing, `.dir` manifest serialization, or `files/md5/<2>/<30>` object layout must preserve deterministic MD5 hashing and backwards-compatible reads.
 3. **Vendor-neutral authentication**: Never hardcode proprietary secret managers or organization-specific services. Integrate external secret providers via the standard `credential_helper` protocol in [docs/protocol.md](docs/protocol.md).
 
 ## Development Workflow

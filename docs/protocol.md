@@ -2,9 +2,9 @@
 
 This document specifies the storage layout, metadata formats, and external `credential_helper` contract implemented by `gvc`.
 
-## 1. DVC 3.x Storage Protocol Compatibility
+## 1. Content-Addressed Storage Protocol
 
-`gvc` is designed to interoperate seamlessly with existing DVC 3.x repositories without re-uploading or rewriting existing objects.
+`gvc` stores tracked files and directory manifests in a deterministic, content-addressed MD5 layout shared across local caches and remote backends.
 
 ### 1.1 Object Addressing (Local Cache & Remotes)
 
@@ -13,11 +13,11 @@ All content-addressed objects use MD5 hashes:
 - **Single file**: `<32-hex>` stored at `files/md5/<first-2-hex>/<remaining-30-hex>`
 - **Directory manifest**: `<32-hex>.dir` stored at `files/md5/<first-2-hex>/<remaining-30-hex>.dir`
 
-When reading from a remote, `gvc` checks the DVC 3.x layout (`files/md5/<2>/<30>[.dir]`) first and transparently falls back to the legacy DVC 2.x layout (`<2>/<30>[.dir]`) if not found. All writes use the DVC 3.x layout.
+When reading from a remote, `gvc` checks the canonical layout (`files/md5/<2>/<30>[.dir]`) first and transparently falls back to the legacy flat layout (`<2>/<30>[.dir]`) if not found. All writes use the canonical layout.
 
 ### 1.2 Directory Manifest (`.dir`) Serialization
 
-Directory manifests are serialized identically to DVC 3.x so the manifest MD5 matches bit-for-bit:
+Directory manifests are serialized deterministically so the manifest MD5 is identical across platforms:
 
 - JSON array of objects, sorted ascending by `relpath` (POSIX `/` separators)
 - Keys ordered alphabetically (`"md5"`, then `"relpath"`)
@@ -30,7 +30,7 @@ Example:
 [{"md5": "d0bbd57123d0be3bea0155871b02b542", "relpath": "a.bin"}, {"md5": "44e8a855bb2b246c57905e0391935141", "relpath": "sub/b.bin"}]
 ```
 
-### 1.3 Pointer Files (`*.dvc`)
+### 1.3 Pointer Files (`*.gvc`)
 
 ```yaml
 outs:

@@ -8,11 +8,11 @@ import (
 	"strings"
 
 	"github.com/detailyang/gvc/internal/auth"
-	"github.com/detailyang/gvc/internal/dvc"
+	"github.com/detailyang/gvc/internal/gvc"
 )
 
 // Backend is the storage protocol interface shared by Google Drive and S3/R2 remotes.
-// All hashes follow DVC 3.x format: "<32-hex>" or "<32-hex>.dir".
+// All hashes follow the CAS format: "<32-hex>" or "<32-hex>.dir".
 type Backend interface {
 	Scheme() string
 	URL() string
@@ -25,7 +25,7 @@ type Backend interface {
 }
 
 // Open instantiates the appropriate remote backend (gdrive:// or s3://) for rc.
-func Open(ctx context.Context, rc *dvc.RemoteConfig, httpClient *http.Client) (Backend, error) {
+func Open(ctx context.Context, rc *gvc.RemoteConfig, httpClient *http.Client) (Backend, error) {
 	rawURL := strings.TrimSpace(rc.URL)
 	switch {
 	case strings.HasPrefix(rawURL, "gdrive://"):
@@ -47,8 +47,8 @@ func Open(ctx context.Context, rc *dvc.RemoteConfig, httpClient *http.Client) (B
 	}
 }
 
-// dvc3ObjectPath returns the DVC 3.x relative object path: files/md5/<2>/<30>[.dir].
-func dvc3ObjectPath(hash string) (prefix, name string, err error) {
+// casObjectPath returns the canonical relative object path: files/md5/<2>/<30>[.dir].
+func casObjectPath(hash string) (prefix, name string, err error) {
 	clean := strings.TrimSpace(hash)
 	rawHex := strings.TrimSuffix(clean, ".dir")
 	if len(rawHex) != 32 {

@@ -51,7 +51,7 @@ type cmdResult struct {
 func hermeticEnv(overrides []string) []string {
 	dropExact := map[string]bool{
 		"GVC_CACHE_TYPE": true, "GVC_CACHE_DIR": true,
-		"GVC_PROXY": true, "DVC_PROXY": true,
+		"GVC_PROXY":  true,
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true,
 		"http_proxy": true, "https_proxy": true, "all_proxy": true,
 		"CI": true, "GITHUB_ACTIONS": true, "GITLAB_CI": true,
@@ -69,7 +69,7 @@ func hermeticEnv(overrides []string) []string {
 		if i := strings.IndexByte(kv, '='); i >= 0 {
 			name = kv[:i]
 		}
-		if dropExact[name] || overrideKeys[name] || strings.HasPrefix(name, "AWS_") || strings.HasPrefix(name, "GVC_") || strings.HasPrefix(name, "DVC_") {
+		if dropExact[name] || overrideKeys[name] || strings.HasPrefix(name, "AWS_") || strings.HasPrefix(name, "GVC_") {
 			continue
 		}
 		env = append(env, kv)
@@ -227,9 +227,9 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(repo, "data", "a.txt"), alpha)
 	writeFile(t, filepath.Join(repo, "data", "sub", "b.bin"), bin)
-	// VCS/DVC metadata inside the added directory must be skipped.
+	// VCS/GVC metadata inside the added directory must be skipped.
 	writeFile(t, filepath.Join(repo, "data", ".git", "HEAD"), []byte("ref: refs/heads/main\n"))
-	writeFile(t, filepath.Join(repo, "data", ".dvc", "config"), []byte("[core]\n"))
+	writeFile(t, filepath.Join(repo, "data", ".gvc", "config"), []byte("[core]\n"))
 
 	// init with a flag after the positional remote path.
 	mustOK(t, runGVC(t, repo, nil, "init", remoteDir, "--name", "store"), "init local remote")
@@ -244,15 +244,15 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 
 	// add with flags after positional args.
 	addRes := mustOK(t, runGVC(t, repo, nil, "add", "data", "-j", "2"), "add")
-	mustContain(t, addRes.stdout, "added data.dvc", "add output")
+	mustContain(t, addRes.stdout, "added data.gvc", "add output")
 
-	ptrRaw, err := os.ReadFile(filepath.Join(repo, "data.dvc"))
+	ptrRaw, err := os.ReadFile(filepath.Join(repo, "data.gvc"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ptr := string(ptrRaw)
 	for _, want := range []string{"md5: ", ".dir", "nfiles: 2", "hash: md5", "path: data"} {
-		mustContain(t, ptr, want, "data.dvc pointer")
+		mustContain(t, ptr, want, "data.gvc pointer")
 	}
 	giRaw, err := os.ReadFile(filepath.Join(repo, ".gitignore"))
 	if err != nil {
@@ -277,13 +277,13 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 	}
 
 	// status / fsck on a healthy repo.
-	statusRes := mustOK(t, runGVC(t, repo, nil, "status", "data.dvc"), "status")
+	statusRes := mustOK(t, runGVC(t, repo, nil, "status", "data.gvc"), "status")
 	mustContain(t, statusRes.stdout, "cache=true", "status output")
 	fsckRes := mustOK(t, runGVC(t, repo, nil, "fsck"), "fsck")
 	mustContain(t, fsckRes.stdout, "OK: 3 object(s) checked", "fsck output")
 
 	// push with a flag after the target.
-	pushRes := mustOK(t, runGVC(t, repo, nil, "push", "data.dvc", "-j", "2"), "push")
+	pushRes := mustOK(t, runGVC(t, repo, nil, "push", "data.gvc", "-j", "2"), "push")
 	mustContain(t, pushRes.stdout, "3 object(s) pushed, 0 already", "push output")
 
 	remoteFiles := listFiles(t, filepath.Join(remoteDir, "files", "md5"))
@@ -359,7 +359,7 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
 		t.Fatal(err)
 	}
-	pullRes := mustOK(t, runGVC(t, repo, nil, "pull", "data.dvc"), "pull")
+	pullRes := mustOK(t, runGVC(t, repo, nil, "pull", "data.gvc"), "pull")
 	mustContain(t, pullRes.stdout, "3 object(s) fetched, 2 file(s) checked out", "pull output")
 	if got := md5File(t, wsPath); got != md5Bytes(alpha) {
 		t.Fatalf("pulled a.txt md5 = %s", got)
@@ -369,7 +369,7 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 	}
 
 	// Cloud status / fsck with flags after targets.
-	stCloud := mustOK(t, runGVC(t, repo, nil, "status", "data.dvc", "--cloud"), "status --cloud")
+	stCloud := mustOK(t, runGVC(t, repo, nil, "status", "data.gvc", "--cloud"), "status --cloud")
 	mustContain(t, stCloud.stdout, "cache=true", "status --cloud")
 	mustContain(t, stCloud.stdout, "remote=true", "status --cloud")
 	fsckCloud := mustOK(t, runGVC(t, repo, nil, "fsck", "--cloud"), "fsck --cloud")
@@ -400,7 +400,7 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 	if err := os.Remove(remoteVictim); err != nil {
 		t.Fatal(err)
 	}
-	stMissing := mustOK(t, runGVC(t, repo, nil, "status", "data.dvc", "--cloud"), "status --cloud missing")
+	stMissing := mustOK(t, runGVC(t, repo, nil, "status", "data.gvc", "--cloud"), "status --cloud missing")
 	mustContain(t, stMissing.stdout, "remote=false", "status --cloud missing")
 	mustContain(t, stMissing.stdout, "missing_remote=1", "status --cloud missing")
 	mustFail(t, runGVC(t, repo, nil, "fsck", "--cloud"), "fsck --cloud missing", "FAILED")
@@ -464,13 +464,13 @@ func TestE2EFlagPlacement(t *testing.T) {
 	// add target then flag.
 	writeFile(t, filepath.Join(repo, "other", "b.txt"), []byte("other"))
 	mustOK(t, runGVC(t, repo, nil, "add", "other", "-q"), "add target then -q")
-	if _, err := os.Stat(filepath.Join(repo, "other.dvc")); err != nil {
-		t.Fatalf("other.dvc not written: %v", err)
+	if _, err := os.Stat(filepath.Join(repo, "other.gvc")); err != nil {
+		t.Fatalf("other.gvc not written: %v", err)
 	}
 
 	// status target then flag (--cloud requires a working remote, so just
 	// check that local status parses the trailing -q).
-	mustOK(t, runGVC(t, repo, nil, "status", "other.dvc", "-q"), "status target then -q")
+	mustOK(t, runGVC(t, repo, nil, "status", "other.gvc", "-q"), "status target then -q")
 	_ = remoteDir
 }
 
@@ -485,11 +485,11 @@ func TestE2EAddGuards(t *testing.T) {
 	mustOK(t, runGVC(t, repo, nil, "init"), "init")
 	writeFile(t, filepath.Join(repo, "data", "a.txt"), []byte("hello"))
 	writeFile(t, filepath.Join(repo, "data", ".git", "HEAD"), []byte("ref\n"))
-	writeFile(t, filepath.Join(repo, "data", ".dvc", "config"), []byte("[core]\n"))
+	writeFile(t, filepath.Join(repo, "data", ".gvc", "config"), []byte("[core]\n"))
 
 	res := runGVC(t, repo, nil, "add", ".")
 	mustFail(t, res, "add .", "repository root")
-	sibling := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+".dvc")
+	sibling := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+".gvc")
 	if _, err := os.Stat(sibling); !os.IsNotExist(err) {
 		t.Fatalf("add . wrote pointer outside repo: %s", sibling)
 	}
@@ -498,16 +498,16 @@ func TestE2EAddGuards(t *testing.T) {
 	writeFile(t, filepath.Join(outside, "x.txt"), []byte("x"))
 	mustFail(t, runGVC(t, repo, nil, "add", outside), "add outside", "outside")
 
-	mustFail(t, runGVC(t, repo, nil, "add", filepath.Join(repo, ".gvc", "config")), "add .dvc metadata", "metadata")
+	mustFail(t, runGVC(t, repo, nil, "add", filepath.Join(repo, ".gvc", "config")), "add .gvc metadata", "metadata")
 
-	// Adding a subtree that contains .git/.dvc only records the real file.
+	// Adding a subtree that contains .git/.gvc only records the real file.
 	addRes := mustOK(t, runGVC(t, repo, nil, "add", "data"), "add data")
-	mustContain(t, addRes.stdout, "added data.dvc", "add data")
-	ptrRaw, err := os.ReadFile(filepath.Join(repo, "data.dvc"))
+	mustContain(t, addRes.stdout, "added data.gvc", "add data")
+	ptrRaw, err := os.ReadFile(filepath.Join(repo, "data.gvc"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustContain(t, string(ptrRaw), "nfiles: 1", "data.dvc nfiles")
+	mustContain(t, string(ptrRaw), "nfiles: 1", "data.gvc nfiles")
 }
 
 // --- untrusted pointers must not escape the workspace ---
@@ -525,19 +525,19 @@ func TestE2ECheckoutRejectsEscapingPaths(t *testing.T) {
 	writeFileMode(t, cacheObjectPath(repo, hash), payload, 0o444)
 
 	// Relative path escaping via pointer `path`.
-	writeFile(t, filepath.Join(repo, "evil.dvc"), []byte(
+	writeFile(t, filepath.Join(repo, "evil.gvc"), []byte(
 		"outs:\n- md5: "+hash+"\n  size: 7\n  hash: md5\n  path: ../escaped-e2e.txt\n"))
 	escaped := filepath.Join(root, "escaped-e2e.txt")
-	mustFail(t, runGVC(t, repo, nil, "checkout", "evil.dvc"), "checkout escaping pointer", "refusing")
+	mustFail(t, runGVC(t, repo, nil, "checkout", "evil.gvc"), "checkout escaping pointer", "refusing")
 	if _, err := os.Stat(escaped); !os.IsNotExist(err) {
 		t.Fatalf("checkout wrote outside repo: %s", escaped)
 	}
 
 	// Absolute path in pointer.
 	absTarget := filepath.Join(root, "abs-escape-e2e.txt")
-	writeFile(t, filepath.Join(repo, "evil-abs.dvc"), []byte(
+	writeFile(t, filepath.Join(repo, "evil-abs.gvc"), []byte(
 		"outs:\n- md5: "+hash+"\n  size: 7\n  hash: md5\n  path: "+absTarget+"\n"))
-	mustFail(t, runGVC(t, repo, nil, "checkout", "evil-abs.dvc"), "checkout absolute pointer", "absolute")
+	mustFail(t, runGVC(t, repo, nil, "checkout", "evil-abs.gvc"), "checkout absolute pointer", "absolute")
 	if _, err := os.Stat(absTarget); !os.IsNotExist(err) {
 		t.Fatalf("checkout wrote to absolute path: %s", absTarget)
 	}
@@ -546,10 +546,10 @@ func TestE2ECheckoutRejectsEscapingPaths(t *testing.T) {
 	manifest := []byte(`[{"md5": "` + hash + `", "relpath": "../escaped-member-e2e.txt"}]`)
 	dirHash := md5Bytes(manifest) + ".dir"
 	writeFileMode(t, cacheObjectPath(repo, dirHash), manifest, 0o444)
-	writeFile(t, filepath.Join(repo, "evil-dir.dvc"), []byte(
+	writeFile(t, filepath.Join(repo, "evil-dir.gvc"), []byte(
 		"outs:\n- md5: "+dirHash+"\n  size: 7\n  nfiles: 1\n  hash: md5\n  path: assets\n"))
 	escapedMember := filepath.Join(root, "escaped-member-e2e.txt")
-	mustFail(t, runGVC(t, repo, nil, "checkout", "evil-dir.dvc"), "checkout escaping manifest", "refusing")
+	mustFail(t, runGVC(t, repo, nil, "checkout", "evil-dir.gvc"), "checkout escaping manifest", "refusing")
 	if _, err := os.Stat(escapedMember); !os.IsNotExist(err) {
 		t.Fatalf("checkout wrote escaping manifest member: %s", escapedMember)
 	}
@@ -796,7 +796,7 @@ func TestE2ES3RemoteRoundTrip(t *testing.T) {
 	}
 
 	mustOK(t, runGVC(t, repo, s3Env, "add", "data"), "add s3")
-	pushRes := mustOK(t, runGVC(t, repo, s3Env, "push", "data.dvc", "-j", "2"), "push s3")
+	pushRes := mustOK(t, runGVC(t, repo, s3Env, "push", "data.gvc", "-j", "2"), "push s3")
 	mustContain(t, pushRes.stdout, "3 object(s) pushed", "push s3")
 
 	stub.mu.Lock()
@@ -832,7 +832,7 @@ func TestE2ES3RemoteRoundTrip(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
 		t.Fatal(err)
 	}
-	pullRes := mustOK(t, runGVC(t, repo, s3Env, "pull", "data.dvc"), "pull s3")
+	pullRes := mustOK(t, runGVC(t, repo, s3Env, "pull", "data.gvc"), "pull s3")
 	mustContain(t, pullRes.stdout, "3 object(s) fetched, 2 file(s) checked out", "pull s3")
 	if got := md5File(t, filepath.Join(repo, "data", "small.txt")); got != md5Bytes(small) {
 		t.Fatalf("small.txt md5 = %s", got)
@@ -970,7 +970,7 @@ func TestE2ESealUnlockExportGrantAndCIFlow(t *testing.T) {
 
 	// Machine A: push works immediately with zero AWS_* env vars (unlocked from homeA cache).
 	mustOK(t, runGVC(t, repo, envA, "add", "model.bin"), "add")
-	pushRes := mustOK(t, runGVC(t, repo, envA, "push", "model.bin.dvc"), "push via sealed creds")
+	pushRes := mustOK(t, runGVC(t, repo, envA, "push", "model.bin.gvc"), "push via sealed creds")
 	mustContain(t, pushRes.stdout, "1 object(s) pushed", "push via sealed creds")
 
 	// Machine A: export one-liner and raw password.
@@ -1006,10 +1006,10 @@ func TestE2ESealUnlockExportGrantAndCIFlow(t *testing.T) {
 	}
 
 	// Blank CI runner without secret must fail fast (never hang).
-	mustFail(t, runGVC(t, repo, []string{"HOME=" + homeCI, "CI=true"}, "pull", "model.bin.dvc"), "CI pull without secret", "could not unlock")
+	mustFail(t, runGVC(t, repo, []string{"HOME=" + homeCI, "CI=true"}, "pull", "model.bin.gvc"), "CI pull without secret", "could not unlock")
 
 	// Blank CI runner with GVC_PASSWORD succeeds.
-	ciPull := mustOK(t, runGVC(t, repo, []string{"HOME=" + homeCI, "CI=true", "GVC_PASSWORD=team-secret-2026"}, "pull", "model.bin.dvc"), "CI pull with GVC_PASSWORD")
+	ciPull := mustOK(t, runGVC(t, repo, []string{"HOME=" + homeCI, "CI=true", "GVC_PASSWORD=team-secret-2026"}, "pull", "model.bin.gvc"), "CI pull with GVC_PASSWORD")
 	mustContain(t, ciPull.stdout, "1 object(s) fetched, 1 file(s) checked out", "CI pull output")
 	if got := md5File(t, filepath.Join(repo, "model.bin")); got != md5Bytes(payload) {
 		t.Fatalf("CI pulled md5 mismatch")
@@ -1028,7 +1028,7 @@ func TestE2ESealUnlockExportGrantAndCIFlow(t *testing.T) {
 	}
 	envB := []string{"HOME=" + homeB}
 	mustOK(t, runGVC(t, repo, envB, "auth", "unlock", "--password", "team-secret-2026"), "machine B unlock")
-	devPull := mustOK(t, runGVC(t, repo, envB, "pull", "model.bin.dvc"), "machine B cached pull")
+	devPull := mustOK(t, runGVC(t, repo, envB, "pull", "model.bin.gvc"), "machine B cached pull")
 	mustContain(t, devPull.stdout, "1 object(s) fetched, 1 file(s) checked out", "machine B pull")
 	if got := md5File(t, filepath.Join(repo, "model.bin")); got != md5Bytes(payload) {
 		t.Fatalf("machine B pulled md5 mismatch")
@@ -1098,12 +1098,12 @@ func TestE2EWorktreeSharedCacheAndDoctor(t *testing.T) {
 	writeFile(t, filepath.Join(wt1, "clip.bin"), []byte("shared-cache-bytes"))
 	mustOK(t, runGVC(t, wt1, env, "add", "clip.bin"), "add wt1")
 
-	// Copy only .gvc/config and clip.bin.dvc to wt2 (nothing pushed to remote).
+	// Copy only .gvc/config and clip.bin.gvc to wt2 (nothing pushed to remote).
 	mustOK(t, runGVC(t, wt2, env, "init", remoteDir), "init wt2")
-	writeFile(t, filepath.Join(wt2, "clip.bin.dvc"), []byte(readFileString(t, filepath.Join(wt1, "clip.bin.dvc"))))
+	writeFile(t, filepath.Join(wt2, "clip.bin.gvc"), []byte(readFileString(t, filepath.Join(wt1, "clip.bin.gvc"))))
 
 	// wt2 checks out directly from the shared GVC_CACHE_DIR without touching remote.
-	mustOK(t, runGVC(t, wt2, env, "checkout", "clip.bin.dvc"), "checkout wt2 from shared cache")
+	mustOK(t, runGVC(t, wt2, env, "checkout", "clip.bin.gvc"), "checkout wt2 from shared cache")
 	if got := readFileString(t, filepath.Join(wt2, "clip.bin")); got != "shared-cache-bytes" {
 		t.Fatalf("wt2 checkout content = %q, want shared-cache-bytes", got)
 	}

@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/detailyang/gvc/internal/cache"
-	"github.com/detailyang/gvc/internal/dvc"
+	"github.com/detailyang/gvc/internal/gvc"
 )
 
 type memRemote struct {
@@ -138,7 +138,7 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-func readManifest(t *testing.T, eng *Engine, dirHash string) []dvc.DirEntry {
+func readManifest(t *testing.T, eng *Engine, dirHash string) []gvc.DirEntry {
 	t.Helper()
 	p, ok, err := eng.Cache.Lookup(dirHash)
 	if err != nil || !ok {
@@ -148,19 +148,18 @@ func readManifest(t *testing.T, eng *Engine, dirHash string) []dvc.DirEntry {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := dvc.ParseDirManifest(data)
+	entries, err := gvc.ParseDirManifest(data)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return entries
 }
 
-func TestAddSkipsVCSAndDvcMetadata(t *testing.T) {
+func TestAddSkipsVCSAndGvcMetadata(t *testing.T) {
 	repo, eng, _ := newTestEngine(t)
 	assetDir := filepath.Join(repo, "assets")
 	writeFile(t, filepath.Join(assetDir, "a.txt"), "aaa")
 	writeFile(t, filepath.Join(assetDir, ".git", "HEAD"), "ref: refs/heads/main")
-	writeFile(t, filepath.Join(assetDir, ".dvc", "config"), "[core]")
 	writeFile(t, filepath.Join(assetDir, ".gvc", "config"), "[core]")
 
 	_, out, err := eng.Add(assetDir)
@@ -183,7 +182,7 @@ func TestAddRejectsRepoRootAndOutsidePaths(t *testing.T) {
 	if _, _, err := eng.Add(repo); err == nil || !strings.Contains(err.Error(), "repository root") {
 		t.Fatalf("Add(repoRoot) = %v, want repository-root error", err)
 	}
-	sibling := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+".dvc")
+	sibling := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+".gvc")
 	if _, err := os.Stat(sibling); !os.IsNotExist(err) {
 		t.Fatalf("Add(repoRoot) must not write pointer outside repo (%s)", sibling)
 	}
@@ -198,9 +197,9 @@ func TestAddRejectsRepoRootAndOutsidePaths(t *testing.T) {
 		t.Fatalf("Add(outside) = %v, want outside error", err)
 	}
 
-	writeFile(t, filepath.Join(repo, ".dvc", "config"), "[core]")
-	if _, _, err := eng.Add(filepath.Join(repo, ".dvc", "config")); err == nil || !strings.Contains(err.Error(), "metadata") {
-		t.Fatalf("Add(.dvc/config) = %v, want metadata error", err)
+	writeFile(t, filepath.Join(repo, ".gvc", "config"), "[core]")
+	if _, _, err := eng.Add(filepath.Join(repo, ".gvc", "config")); err == nil || !strings.Contains(err.Error(), "metadata") {
+		t.Fatalf("Add(.gvc/config) = %v, want metadata error", err)
 	}
 	if _, _, err := eng.Add(filepath.Join(repo, "a.txt", "..")); err == nil {
 		t.Fatal("Add(resolved repo root) must fail")
@@ -359,7 +358,7 @@ func TestGCRemovesOnlyUnreferencedObjects(t *testing.T) {
 	}
 
 	// Refuses to run when a referenced manifest is missing from the cache.
-	pf, err := dvc.ReadPointer(ptr)
+	pf, err := gvc.ReadPointer(ptr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +380,7 @@ func TestCheckoutRejectsEscapingPaths(t *testing.T) {
 	}
 
 	// Relative path escaping the repo via pointer `path`.
-	ptr := filepath.Join(repo, "evil.dvc")
+	ptr := filepath.Join(repo, "evil.gvc")
 	writeFile(t, ptr, "outs:\n- md5: "+hash+"\n  size: 7\n  hash: md5\n  path: ../../escaped.txt\n")
 	escaped := filepath.Join(filepath.Dir(repo), "escaped.txt")
 	_ = os.Remove(escaped)
@@ -394,7 +393,7 @@ func TestCheckoutRejectsEscapingPaths(t *testing.T) {
 
 	// Absolute path in pointer.
 	absTarget := filepath.Join(t.TempDir(), "abs-escape.txt")
-	ptrAbs := filepath.Join(repo, "evil-abs.dvc")
+	ptrAbs := filepath.Join(repo, "evil-abs.gvc")
 	writeFile(t, ptrAbs, "outs:\n- md5: "+hash+"\n  size: 7\n  hash: md5\n  path: "+absTarget+"\n")
 	if _, err := eng.Checkout([]string{ptrAbs}); err == nil || !strings.Contains(err.Error(), "absolute") {
 		t.Fatalf("Checkout absolute path = %v, want absolute error", err)
@@ -410,7 +409,7 @@ func TestCheckoutRejectsEscapingPaths(t *testing.T) {
 	if _, err := eng.Cache.PutBytes(manifest, dirHash); err != nil {
 		t.Fatal(err)
 	}
-	ptrDir := filepath.Join(repo, "evil-dir.dvc")
+	ptrDir := filepath.Join(repo, "evil-dir.gvc")
 	writeFile(t, ptrDir, "outs:\n- md5: "+dirHash+"\n  size: 7\n  nfiles: 1\n  hash: md5\n  path: assets\n")
 	escapedMember := filepath.Join(repo, "evil-member.txt")
 	if _, err := eng.Checkout([]string{ptrDir}); err == nil || !strings.Contains(err.Error(), "refusing") {
@@ -434,7 +433,7 @@ func (s *strictRemote) Put(ctx context.Context, hash string, srcPath string) err
 		if err != nil {
 			return err
 		}
-		entries, err := dvc.ParseDirManifest(data)
+		entries, err := gvc.ParseDirManifest(data)
 		if err != nil {
 			return err
 		}

@@ -1,4 +1,4 @@
-package dvc
+package gvc
 
 import (
 	"os"
@@ -6,9 +6,8 @@ import (
 	"testing"
 )
 
-// TestEncodeDirManifestMatchesRealDVC3 verifies bit-for-bit MD5 compatibility
-// with an actual .dir object produced by DVC 3.67.1.
-func TestEncodeDirManifestMatchesRealDVC3(t *testing.T) {
+// TestEncodeDirManifestDeterministic verifies deterministic .dir manifest serialization and MD5.
+func TestEncodeDirManifestDeterministic(t *testing.T) {
 	entries := []DirEntry{
 		{MD5: "44e8a855bb2b246c57905e0391935141", RelPath: "video/2026-11-21-bilibili-bv1qa3u6hexk.mp4"},
 		{MD5: "d0bbd57123d0be3bea0155871b02b542", RelPath: "video/2026-11-21-bilibili-bv12bst6weyw.mp4"},
@@ -56,8 +55,8 @@ func TestPointerRoundTrip(t *testing.T) {
 
 func TestLoadConfigMergesGVCAndLocal(t *testing.T) {
 	dir := t.TempDir()
-	dvcDir := filepath.Join(dir, ".gvc")
-	if err := os.MkdirAll(dvcDir, 0o755); err != nil {
+	gvcDir := filepath.Join(dir, ".gvc")
+	if err := os.MkdirAll(gvcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	baseCfg := `[core]
@@ -70,10 +69,10 @@ func TestLoadConfigMergesGVCAndLocal(t *testing.T) {
     profile = demo-profile
     proxy = http://127.0.0.1:7890
 `
-	if err := os.WriteFile(filepath.Join(dvcDir, "config"), []byte(baseCfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(gvcDir, "config"), []byte(baseCfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dvcDir, "config.local"), []byte(localCfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(gvcDir, "config.local"), []byte(localCfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

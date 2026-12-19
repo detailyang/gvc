@@ -13,9 +13,9 @@ import (
 	"strings"
 )
 
-// Local is a filesystem/DVC-style local directory remote (external disk, NAS
+// Local is a filesystem local directory remote (external disk, NAS
 // mount, or another checkout). Objects use the same relative layout as
-// S3/GDrive remotes: files/md5/<2-hex>/<30-hex>[.dir], with legacy DVC 2.x
+// S3/GDrive remotes: files/md5/<2-hex>/<30-hex>[.dir], with legacy flat
 // <2-hex>/<30-hex> objects readable as well.
 type Local struct {
 	rawURL string
@@ -54,7 +54,7 @@ func IsLocalURL(raw string) bool {
 }
 
 // NewLocal builds a local remote backend rooted at rawURL. Relative paths are
-// resolved against repoRoot so committed .dvc/config entries stay portable.
+// resolved against repoRoot so committed .gvc/config entries stay portable.
 func NewLocal(rawURL, repoRoot string) (*Local, error) {
 	p, ok := LocalPath(rawURL)
 	if !ok || strings.TrimSpace(p) == "" {
@@ -88,7 +88,7 @@ func (l *Local) AuthSource() string { return "local-filesystem" }
 func (l *Local) Root() string { return l.root }
 
 func (l *Local) objectPath(hash string, legacy bool) (string, error) {
-	prefix, name, err := dvc3ObjectPath(hash)
+	prefix, name, err := casObjectPath(hash)
 	if err != nil {
 		return "", err
 	}
@@ -149,7 +149,7 @@ func (l *Local) Get(_ context.Context, hash string) (io.ReadCloser, error) {
 }
 
 // Put copies srcPath into the remote, verifying its MD5 against hash, writing
-// through a temp file and committing read-only (0444) like the DVC cache.
+// through a temp file and committing read-only (0444) like the local cache.
 func (l *Local) Put(ctx context.Context, hash string, srcPath string) error {
 	if ok, err := l.Exists(ctx, hash); err != nil {
 		return err

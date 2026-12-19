@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/detailyang/gvc/internal/dvc"
+	"github.com/detailyang/gvc/internal/gvc"
 )
 
 func clearGDriveEnv(t *testing.T) {
@@ -27,11 +27,8 @@ func clearGDriveEnv(t *testing.T) {
 		"GVC_GDRIVE_SERVICE_ACCOUNT_JSON",
 		"GOOGLE_APPLICATION_CREDENTIALS",
 		"GVC_GDRIVE_REFRESH_TOKEN",
-		"DVC_GDRIVE_REFRESH_TOKEN",
 		"GVC_GDRIVE_CLIENT_ID",
-		"DVC_GDRIVE_CLIENT_ID",
 		"GVC_GDRIVE_CLIENT_SECRET",
-		"DVC_GDRIVE_CLIENT_SECRET",
 		"GVC_CREDENTIAL_HELPER",
 	} {
 		t.Setenv(k, "")
@@ -42,7 +39,7 @@ func TestResolveGDriveFromCredentialHelper(t *testing.T) {
 	clearGDriveEnv(t)
 
 	helper := `printf '{"client_id":"%s","client_secret":"sec","refresh_token":"%s"}' "$GVC_REMOTE_NAME" "$GVC_REMOTE_SCHEME-$GVC_PROTOCOL_VERSION"`
-	creds, err := ResolveGDrive(context.Background(), &dvc.RemoteConfig{
+	creds, err := ResolveGDrive(context.Background(), &gvc.RemoteConfig{
 		Name:             "assets",
 		URL:              "gdrive://folder123",
 		CredentialHelper: helper,
@@ -59,7 +56,7 @@ func TestResolveGDriveDirectAccessToken(t *testing.T) {
 	clearGDriveEnv(t)
 	t.Setenv("GVC_GDRIVE_ACCESS_TOKEN", "test-access-token")
 
-	creds, err := ResolveGDrive(context.Background(), &dvc.RemoteConfig{
+	creds, err := ResolveGDrive(context.Background(), &gvc.RemoteConfig{
 		Name: "assets",
 		URL:  "gdrive://folder123",
 	})
@@ -97,7 +94,7 @@ func TestResolveGDriveServiceAccountAndSignJWT(t *testing.T) {
 	}
 
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saPath)
-	creds, err := ResolveGDrive(context.Background(), &dvc.RemoteConfig{
+	creds, err := ResolveGDrive(context.Background(), &gvc.RemoteConfig{
 		Name: "assets",
 		URL:  "gdrive://folder123",
 	})
@@ -158,7 +155,7 @@ endpoint_url = https://account.r2.cloudflarestorage.com
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", credFile)
 
 	// Shared credentials with profile
-	c1, err := ResolveS3(context.Background(), &dvc.RemoteConfig{
+	c1, err := ResolveS3(context.Background(), &gvc.RemoteConfig{
 		Name:    "r2",
 		URL:     "s3://bucket/prefix",
 		Profile: "r2",
@@ -171,7 +168,7 @@ endpoint_url = https://account.r2.cloudflarestorage.com
 	}
 
 	// Credential helper takes precedence over shared file
-	c2, err := ResolveS3(context.Background(), &dvc.RemoteConfig{
+	c2, err := ResolveS3(context.Background(), &gvc.RemoteConfig{
 		Name:             "r2",
 		URL:              "s3://bucket/prefix",
 		CredentialHelper: `printf '{"access_key_id":"AKIA_HELPER","secret_access_key":"SEC_HELPER","region":"us-west-2"}'`,

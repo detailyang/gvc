@@ -1,4 +1,4 @@
-package dvc
+package gvc
 
 import (
 	"bufio"
@@ -16,12 +16,12 @@ import (
 	"strings"
 )
 
-// PointerFile represents a DVC-compatible .dvc YAML file.
+// PointerFile represents a .gvc YAML pointer file.
 type PointerFile struct {
 	Outs []Out
 }
 
-// Out represents a single tracked output in a .dvc file.
+// Out represents a single tracked output in a .gvc pointer file.
 type Out struct {
 	MD5     string
 	Size    int64
@@ -38,7 +38,7 @@ func (o Out) IsDir() bool {
 	return strings.HasSuffix(o.MD5, ".dir")
 }
 
-// CacheEnabled reports whether this output uses cache (default true in DVC).
+// CacheEnabled reports whether this output uses cache (default true).
 func (o Out) CacheEnabled() bool {
 	if o.Cache == nil {
 		return true
@@ -46,13 +46,13 @@ func (o Out) CacheEnabled() bool {
 	return *o.Cache
 }
 
-// DirEntry is one entry in a DVC .dir manifest JSON array.
+// DirEntry is one entry in a .dir manifest JSON array.
 type DirEntry struct {
 	MD5     string `json:"md5"`
 	RelPath string `json:"relpath"`
 }
 
-// ReadPointer parses a .dvc file from disk.
+// ReadPointer parses a .gvc pointer file from disk.
 func ReadPointer(path string) (PointerFile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -61,7 +61,7 @@ func ReadPointer(path string) (PointerFile, error) {
 	return ParsePointer(data)
 }
 
-// ParsePointer parses DVC .dvc YAML bytes with zero external dependencies.
+// ParsePointer parses .gvc YAML bytes with zero external dependencies.
 func ParsePointer(data []byte) (PointerFile, error) {
 	var pf PointerFile
 	inOuts := false
@@ -110,7 +110,7 @@ func ParsePointer(data []byte) (PointerFile, error) {
 		return PointerFile{}, err
 	}
 	if len(pf.Outs) == 0 {
-		return PointerFile{}, errors.New("dvc file has no outs")
+		return PointerFile{}, errors.New("gvc pointer file has no outs")
 	}
 	return pf, nil
 }
@@ -149,7 +149,7 @@ func applyOutField(o *Out, key, val string) {
 	}
 }
 
-// MarshalPointer serializes a PointerFile in canonical DVC 3.x YAML style.
+// MarshalPointer serializes a PointerFile in canonical YAML style.
 func MarshalPointer(pf PointerFile) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.WriteString("outs:\n")
@@ -199,7 +199,7 @@ func yamlSafeScalar(s string) string {
 	return s
 }
 
-// WritePointer atomically writes a .dvc pointer file.
+// WritePointer atomically writes a .gvc pointer file.
 func WritePointer(path string, pf PointerFile) error {
 	data, err := MarshalPointer(pf)
 	if err != nil {
@@ -228,10 +228,9 @@ func WritePointer(path string, pf PointerFile) error {
 	return os.Rename(tmpName, path)
 }
 
-// EncodeDirManifest encodes directory entries in DVC's exact Python json.dumps
+// EncodeDirManifest encodes directory entries in canonical deterministic JSON
 // format: sorted by relpath, keys in alphabetical order ("md5", "relpath"),
-// separators (", ", ": "), and no trailing newline. This guarantees bit-for-bit
-// identical .dir MD5 hashes with DVC 3.x.
+// separators (", ", ": "), and no trailing newline.
 func EncodeDirManifest(entries []DirEntry) ([]byte, string, error) {
 	sorted := make([]DirEntry, len(entries))
 	copy(sorted, entries)
@@ -276,7 +275,7 @@ func marshalJSONString(s string) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-// ParseDirManifest parses a DVC .dir JSON manifest.
+// ParseDirManifest parses a .dir JSON manifest.
 func ParseDirManifest(data []byte) ([]DirEntry, error) {
 	var entries []DirEntry
 	if err := json.Unmarshal(data, &entries); err != nil {
@@ -300,7 +299,7 @@ func HashFileMD5(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// DiscoverPointers finds all .dvc files under root (skipping .git, .dvc, .gvc,
+// DiscoverPointers finds all .gvc pointer files under root (skipping .git, .gvc,
 // node_modules, and .worktrees).
 func DiscoverPointers(root string) ([]string, error) {
 	var found []string
@@ -310,12 +309,12 @@ func DiscoverPointers(root string) ([]string, error) {
 		}
 		if d.IsDir() {
 			name := d.Name()
-			if name == ".git" || name == ".dvc" || name == ".gvc" || name == "node_modules" || name == ".worktrees" {
+			if name == ".git" || name == ".gvc" || name == "node_modules" || name == ".worktrees" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if strings.HasSuffix(d.Name(), ".dvc") {
+		if strings.HasSuffix(d.Name(), ".gvc") {
 			found = append(found, path)
 		}
 		return nil

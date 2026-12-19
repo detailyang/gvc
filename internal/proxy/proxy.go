@@ -21,7 +21,7 @@ type Resolved struct {
 // Resolve determines the proxy URL in priority order:
 // 1. explicitFlag (--proxy)
 // 2. configProxy (remote proxy setting)
-// 3. GVC_PROXY / DVC_PROXY
+// 3. GVC_PROXY
 // 4. HTTPS_PROXY / https_proxy / HTTP_PROXY / http_proxy
 // 5. macOS system proxy via `scutil --proxy` (when on darwin)
 // If noProxy is true, returns nil without error.
@@ -36,7 +36,6 @@ func Resolve(explicitFlag, configProxy string, noProxy bool) (*Resolved, error) 
 		{explicitFlag, "--proxy"},
 		{configProxy, "remote.proxy"},
 		{os.Getenv("GVC_PROXY"), "GVC_PROXY"},
-		{os.Getenv("DVC_PROXY"), "DVC_PROXY"},
 		{os.Getenv("HTTPS_PROXY"), "HTTPS_PROXY"},
 		{os.Getenv("https_proxy"), "https_proxy"},
 		{os.Getenv("HTTP_PROXY"), "HTTP_PROXY"},

@@ -1,4 +1,4 @@
-package dvc
+package gvc
 
 import (
 	"bufio"
@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// Config represents merged DVC/GVC repository configuration.
+// Config represents merged GVC repository configuration.
 type Config struct {
 	RepoRoot string
 	Core     CoreConfig
@@ -29,14 +29,14 @@ type CacheConfig struct {
 	Type string
 }
 
-// RemoteConfig holds ['remote "<name>"'] settings, supporting both standard DVC
-// keys and GVC zero-init auth extensions.
+// RemoteConfig holds ['remote "<name>"'] settings, including storage
+// backend options and zero-init auth extensions.
 type RemoteConfig struct {
 	RepoRoot string
 	Name     string
 	URL      string
 
-	// Google Drive (DVC-compatible)
+	// Google Drive
 	Profile                 string
 	GDriveClientID          string
 	GDriveClientSecret      string
@@ -44,7 +44,7 @@ type RemoteConfig struct {
 	GDriveUseServiceAccount bool
 	GDriveServiceAccount    string
 
-	// S3 / R2 (DVC-compatible)
+	// S3 / R2
 	EndpointURL     string
 	Region          string
 	AccessKeyID     string
@@ -147,7 +147,7 @@ func (c *Config) DefaultRemote(name string) (*RemoteConfig, error) {
 
 // NormalizeRemoteURL accepts either canonical remote URLs (gdrive://<id>, s3://<bucket>)
 // or pasted Google Drive folder links (https://drive.google.com/drive/folders/<id>)
-// and returns the canonical DVC-compatible remote URL.
+// and returns the canonical remote URL.
 func NormalizeRemoteURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(s, "https://drive.google.com/") || strings.HasPrefix(s, "http://drive.google.com/") {
@@ -235,7 +235,7 @@ func mergeConfigFile(cfg *Config, path string) error {
 	return scanner.Err()
 }
 
-// parseSectionHeader handles both DVC's quoted `'remote "assets"'` and standard
+// parseSectionHeader handles both quoted `'remote "assets"'` and unquoted
 // `remote "assets"` or `core` headers.
 func parseSectionHeader(header string) (section, name string) {
 	h := strings.TrimSpace(header)

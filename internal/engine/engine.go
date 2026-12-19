@@ -13,11 +13,11 @@ import (
 	"sync/atomic"
 
 	"github.com/detailyang/gvc/internal/cache"
-	"github.com/detailyang/gvc/internal/dvc"
+	"github.com/detailyang/gvc/internal/gvc"
 	"github.com/detailyang/gvc/internal/remote"
 )
 
-// Engine coordinates local CAS cache, .dvc pointer files, and remote transfers.
+// Engine coordinates local CAS cache, .gvc pointer files, and remote transfers.
 type Engine struct {
 	RepoRoot string
 	Cache    *cache.Store
@@ -39,12 +39,12 @@ func (e *Engine) logf(format string, args ...any) {
 	}
 }
 
-// Add hashes a file or directory into the local CAS cache, writes the DVC-compatible
-// <target>.dvc pointer file, and updates the adjacent .gitignore.
-func (e *Engine) Add(targetPath string) (string, dvc.Out, error) {
+// Add hashes a file or directory into the local CAS cache, writes the
+// <target>.gvc pointer file, and updates the adjacent .gitignore.
+func (e *Engine) Add(targetPath string) (string, gvc.Out, error) {
 	abs, err := filepath.Abs(targetPath)
 	if err != nil {
-		return "", dvc.Out{}, err
+		return "", gvc.Out{}, err
 	}
 	abs = canonicalPath(abs)
 	if e.RepoRoot != "" {
@@ -52,19 +52,19 @@ func (e *Engine) Add(targetPath string) (string, dvc.Out, error) {
 		rel, relErr := filepath.Rel(root, abs)
 		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			if relErr == nil && rel == "." {
-				return "", dvc.Out{}, fmt.Errorf("refusing to add repository root %s: add a file or subdirectory inside the repo", root)
+				return "", gvc.Out{}, fmt.Errorf("refusing to add repository root %s: add a file or subdirectory inside the repo", root)
 			}
-			return "", dvc.Out{}, fmt.Errorf("%s is outside the repository root %s", abs, root)
+			return "", gvc.Out{}, fmt.Errorf("%s is outside the repository root %s", abs, root)
 		}
 		switch strings.SplitN(filepath.ToSlash(rel), "/", 2)[0] {
-		case ".git", ".dvc", ".gvc":
-			return "", dvc.Out{}, fmt.Errorf("refusing to add %s: it is inside %s metadata", abs, filepath.ToSlash(rel))
+		case ".git", ".gvc":
+			return "", gvc.Out{}, fmt.Errorf("refusing to add %s: it is inside %s metadata", abs, filepath.ToSlash(rel))
 		}
 		abs = filepath.Join(root, rel)
 	}
 	st, err := os.Stat(abs)
 	if err != nil {
-		return "", dvc.Out{}, err
+		return "", gvc.Out{}, err
 	}
 
 	cacheRoot := ""
@@ -76,32 +76,32 @@ func (e *Engine) Add(targetPath string) (string, dvc.Out, error) {
 
 	dir := filepath.Dir(abs)
 	base := filepath.Base(abs)
-	ptrPath := abs + ".dvc"
+	ptrPath := abs + ".gvc"
 
-	var out dvc.Out
+	var out gvc.Out
 	if !st.IsDir() {
 		hash, size, err := e.Cache.PutFile(abs)
 		if err != nil {
-			return "", dvc.Out{}, err
+			return "", gvc.Out{}, err
 		}
-		out = dvc.Out{
+		out = gvc.Out{
 			MD5:  hash,
 			Size: size,
 			Hash: "md5",
 			Path: base,
 		}
 	} else {
-		var entries []dvc.DirEntry
+		var entries []gvc.DirEntry
 		var totalSize int64
 		err := filepath.WalkDir(abs, func(p string, d os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 			if d.IsDir() {
-				// Never swallow VCS metadata, .dvc/.gvc state, or the CAS cache
+				// Never swallow VCS metadata, .gvc state, or the CAS cache
 				// itself (which would make the directory hash depend on hashing).
 				switch d.Name() {
-				case ".git", ".dvc", ".gvc", ".hg", ".svn":
+				case ".git", ".gvc", ".hg", ".svn":
 					return filepath.SkipDir
 				}
 				if cacheRoot != "" && filepath.Clean(p) == cacheRoot {
@@ -117,7 +117,7 @@ func (e *Engine) Add(targetPath string) (string, dvc.Out, error) {
 			if err != nil {
 				return err
 			}
-			entries = append(entries, dvc.DirEntry{
+			entries = append(entries, gvc.DirEntry{
 				MD5:     hash,
 				RelPath: filepath.ToSlash(rel),
 			})
@@ -125,16 +125,16 @@ func (e *Engine) Add(targetPath string) (string, dvc.Out, error) {
 			return nil
 		})
 		if err != nil {
-			return "", dvc.Out{}, err
+			return "", gvc.Out{}, err
 		}
-		raw, dirHash, err := dvc.EncodeDirManifest(entries)
+		raw, dirHash, err := gvc.EncodeDirManifest(entries)
 		if err != nil {
-			return "", dvc.Out{}, err
+			return "", gvc.Out{}, err
 		}
 		if _, err := e.Cache.PutBytes(raw, dirHash); err != nil {
-			return "", dvc.Out{}, err
+			return "", gvc.Out{}, err
 		}
-		out = dvc.Out{
+		out = gvc.Out{
 			MD5:    dirHash,
 			Size:   totalSize,
 			NFiles: len(entries),
@@ -143,20 +143,20 @@ func (e *Engine) Add(targetPath string) (string, dvc.Out, error) {
 		}
 	}
 
-	if err := dvc.WritePointer(ptrPath, dvc.PointerFile{Outs: []dvc.Out{out}}); err != nil {
-		return "", dvc.Out{}, err
+	if err := gvc.WritePointer(ptrPath, gvc.PointerFile{Outs: []gvc.Out{out}}); err != nil {
+		return "", gvc.Out{}, err
 	}
-	if err := dvc.EnsureGitignore(dir, base); err != nil {
-		return "", dvc.Out{}, err
+	if err := gvc.EnsureGitignore(dir, base); err != nil {
+		return "", gvc.Out{}, err
 	}
 	return ptrPath, out, nil
 }
 
-// ResolveTargets resolves CLI target arguments into concrete .dvc pointer file paths.
-// If targets is empty, discovers all .dvc files in RepoRoot.
+// ResolveTargets resolves CLI target arguments into concrete .gvc pointer file paths.
+// If targets is empty, discovers all .gvc files in RepoRoot.
 func (e *Engine) ResolveTargets(targets []string) ([]string, error) {
 	if len(targets) == 0 {
-		return dvc.DiscoverPointers(e.RepoRoot)
+		return gvc.DiscoverPointers(e.RepoRoot)
 	}
 	var out []string
 	seen := make(map[string]bool)
@@ -165,11 +165,11 @@ func (e *Engine) ResolveTargets(targets []string) ([]string, error) {
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(e.RepoRoot, p)
 		}
-		if !strings.HasSuffix(p, ".dvc") {
-			if st, err := os.Stat(p + ".dvc"); err == nil && !st.IsDir() {
-				p = p + ".dvc"
+		if !strings.HasSuffix(p, ".gvc") {
+			if st, err := os.Stat(p + ".gvc"); err == nil && !st.IsDir() {
+				p = p + ".gvc"
 			} else if st, err := os.Stat(p); err == nil && st.IsDir() {
-				found, err := dvc.DiscoverPointers(p)
+				found, err := gvc.DiscoverPointers(p)
 				if err != nil {
 					return nil, err
 				}
@@ -191,7 +191,7 @@ func (e *Engine) ResolveTargets(targets []string) ([]string, error) {
 	return out, nil
 }
 
-// Push uploads all objects referenced by the given .dvc pointers from local cache to remote.
+// Push uploads all objects referenced by the given .gvc pointers from local cache to remote.
 // Every object's MD5 is verified before upload, and directory manifests are
 // uploaded only after all leaf objects they reference.
 func (e *Engine) Push(ctx context.Context, pointerPaths []string) (pushed int, skipped int, err error) {
@@ -256,7 +256,7 @@ func (e *Engine) Fetch(ctx context.Context, pointerPaths []string) (fetched int,
 	seen := make(map[string]bool)
 
 	for _, pp := range pointerPaths {
-		pf, err := dvc.ReadPointer(pp)
+		pf, err := gvc.ReadPointer(pp)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -310,7 +310,7 @@ func (e *Engine) Fetch(ctx context.Context, pointerPaths []string) (fetched int,
 		if err != nil {
 			return int(fetchedCount.Load()), int(skippedCount.Load()), err
 		}
-		entries, err := dvc.ParseDirManifest(data)
+		entries, err := gvc.ParseDirManifest(data)
 		if err != nil {
 			return int(fetchedCount.Load()), int(skippedCount.Load()), err
 		}
@@ -332,7 +332,7 @@ func (e *Engine) Fetch(ctx context.Context, pointerPaths []string) (fetched int,
 func (e *Engine) Checkout(pointerPaths []string) (int, error) {
 	checkedOut := 0
 	for _, pp := range pointerPaths {
-		pf, err := dvc.ReadPointer(pp)
+		pf, err := gvc.ReadPointer(pp)
 		if err != nil {
 			return checkedOut, err
 		}
@@ -363,7 +363,7 @@ func (e *Engine) Checkout(pointerPaths []string) (int, error) {
 			if err != nil {
 				return checkedOut, err
 			}
-			entries, err := dvc.ParseDirManifest(data)
+			entries, err := gvc.ParseDirManifest(data)
 			if err != nil {
 				return checkedOut, err
 			}
@@ -435,7 +435,7 @@ func (e *Engine) dropCorrupt(pointerPaths []string) error {
 	return nil
 }
 
-// StatusItem describes the sync state of one .dvc pointer output.
+// StatusItem describes the sync state of one .gvc pointer output.
 type StatusItem struct {
 	Pointer       string
 	Path          string
@@ -452,7 +452,7 @@ type StatusItem struct {
 func (e *Engine) Status(ctx context.Context, pointerPaths []string, cloud bool) ([]StatusItem, error) {
 	var items []StatusItem
 	for _, pp := range pointerPaths {
-		pf, err := dvc.ReadPointer(pp)
+		pf, err := gvc.ReadPointer(pp)
 		if err != nil {
 			return nil, err
 		}
@@ -508,7 +508,7 @@ func (e *Engine) missingRemote(ctx context.Context, hashes []string) (int, error
 }
 
 // FSCKResult reports the integrity check outcome over all objects referenced by
-// the selected .dvc pointers.
+// the selected .gvc pointers.
 type FSCKResult struct {
 	Objects       int
 	MissingLocal  []string
@@ -570,14 +570,14 @@ type GCResult struct {
 	RemovedList []string
 }
 
-// GC removes cache objects not referenced by the selected .dvc pointers
-// (both DVC 3.x and legacy 2.x cache layouts). With dryRun=true it only
+// GC removes cache objects not referenced by the selected .gvc pointers
+// (both canonical and legacy cache layouts). With dryRun=true it only
 // reports. It refuses to run if a directory manifest needed to enumerate
 // referenced objects is missing from the cache.
 func (e *Engine) GC(ctx context.Context, pointerPaths []string, dryRun bool) (GCResult, error) {
 	var res GCResult
 	for _, pp := range pointerPaths {
-		pf, err := dvc.ReadPointer(pp)
+		pf, err := gvc.ReadPointer(pp)
 		if err != nil {
 			return res, err
 		}
@@ -634,7 +634,7 @@ func (e *Engine) GC(ctx context.Context, pointerPaths []string, dryRun bool) (GC
 // itself for files, or member objects plus the manifest for directories.
 // The second return value is false when a directory's manifest is not in the
 // local cache (in which case only the manifest hash is returned).
-func (e *Engine) outputHashes(out dvc.Out) ([]string, bool, error) {
+func (e *Engine) outputHashes(out gvc.Out) ([]string, bool, error) {
 	if !out.IsDir() {
 		return []string{out.MD5}, true, nil
 	}
@@ -649,7 +649,7 @@ func (e *Engine) outputHashes(out dvc.Out) ([]string, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	entries, err := dvc.ParseDirManifest(data)
+	entries, err := gvc.ParseDirManifest(data)
 	if err != nil {
 		return nil, false, fmt.Errorf("parse dir manifest %s: %w", out.MD5, err)
 	}
@@ -678,7 +678,7 @@ func (e *Engine) referencedHashes(pointerPaths []string) ([]string, error) {
 		}
 	}
 	for _, pp := range pointerPaths {
-		pf, err := dvc.ReadPointer(pp)
+		pf, err := gvc.ReadPointer(pp)
 		if err != nil {
 			return nil, err
 		}
@@ -718,7 +718,7 @@ func (e *Engine) collectLocalHashes(pointerPaths []string) (leaves, manifests []
 	}
 
 	for _, pp := range pointerPaths {
-		pf, err := dvc.ReadPointer(pp)
+		pf, err := gvc.ReadPointer(pp)
 		if err != nil {
 			return nil, nil, err
 		}

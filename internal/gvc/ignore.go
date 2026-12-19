@@ -1,4 +1,4 @@
-package dvc
+package gvc
 
 import (
 	"errors"

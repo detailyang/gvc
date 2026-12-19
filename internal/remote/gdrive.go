@@ -28,7 +28,7 @@ const (
 	gdriveChunkBytes        = 8 * 1024 * 1024 // 8 MiB (must be multiple of 256 KiB)
 )
 
-// GDrive implements the DVC 3.x Google Drive storage protocol over Drive API v3:
+// GDrive implements the Google Drive storage backend over Drive API v3:
 //
 //	gdrive://<root_folder_id>[/optional/subpath]
 //
@@ -36,7 +36,7 @@ const (
 //
 //	<root>/files/md5/<2-hex>/<30-hex>[.dir]
 //
-// Reads also fall back to DVC 2.x legacy layout (<root>/<2-hex>/<30-hex>) if not
+// Reads also fall back to the legacy flat layout (<root>/<2-hex>/<30-hex>) if not
 // found under files/md5.
 type GDrive struct {
 	rawURL     string
@@ -375,11 +375,11 @@ func (g *GDrive) createFolder(ctx context.Context, parentID, name string) (strin
 }
 
 func (g *GDrive) findObjectFileID(ctx context.Context, hash string) (string, error) {
-	prefix, name, err := dvc3ObjectPath(hash)
+	prefix, name, err := casObjectPath(hash)
 	if err != nil {
 		return "", err
 	}
-	// 1. DVC 3.x: <base>/files/md5/<2>/<30>
+	// 1. Canonical layout: <base>/files/md5/<2>/<30>
 	if md5Root, err := g.resolveMD5Root(ctx, false); err == nil && md5Root != "" {
 		if shardID, err := g.lookupOrCreateFolder(ctx, md5Root, prefix, false); err == nil && shardID != "" {
 			if id, err := g.findChild(ctx, shardID, name, false); err != nil {
@@ -389,7 +389,7 @@ func (g *GDrive) findObjectFileID(ctx context.Context, hash string) (string, err
 			}
 		}
 	}
-	// 2. Legacy DVC 2.x fallback: <base>/<2>/<30>
+	// 2. Legacy flat layout fallback: <base>/<2>/<30>
 	if base, err := g.resolveBaseFolder(ctx, false); err == nil && base != "" {
 		if shardID, err := g.lookupOrCreateFolder(ctx, base, prefix, false); err == nil && shardID != "" {
 			return g.findChild(ctx, shardID, name, false)
@@ -432,7 +432,7 @@ func (g *GDrive) Get(ctx context.Context, hash string) (io.ReadCloser, error) {
 }
 
 func (g *GDrive) Put(ctx context.Context, hash string, srcPath string) error {
-	prefix, name, err := dvc3ObjectPath(hash)
+	prefix, name, err := casObjectPath(hash)
 	if err != nil {
 		return err
 	}

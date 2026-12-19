@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/detailyang/gvc/internal/dvc"
+	"github.com/detailyang/gvc/internal/gvc"
 )
 
 func md5Hex(b []byte) string {
@@ -113,7 +113,7 @@ func TestLocalBackendPutExistsGetList(t *testing.T) {
 		t.Fatal("mismatched object must not be committed to the remote")
 	}
 
-	// Legacy DVC 2.x layout objects are readable.
+	// Legacy flat layout objects are readable.
 	legacyPayload := []byte("legacy-object")
 	legacyHash := md5Hex(legacyPayload)
 	legacyPath := filepath.Join(remoteRoot, legacyHash[:2], legacyHash[2:])
@@ -160,7 +160,7 @@ func TestLocalRelativePathResolvesAgainstRepoRoot(t *testing.T) {
 func TestOpenDispatchesLocalRemote(t *testing.T) {
 	repoRoot := t.TempDir()
 	raw := filepath.Join(t.TempDir(), "lane")
-	backend, err := Open(context.Background(), &dvc.RemoteConfig{URL: raw, RepoRoot: repoRoot}, nil)
+	backend, err := Open(context.Background(), &gvc.RemoteConfig{URL: raw, RepoRoot: repoRoot}, nil)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

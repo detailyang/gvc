@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/detailyang/gvc/internal/dvc"
+	"github.com/detailyang/gvc/internal/gvc"
 	"github.com/detailyang/gvc/internal/remote"
 )
 
@@ -59,7 +59,7 @@ func (p *prompter) line(label, def string) (string, error) {
 // promptInitRemote walks the user through choosing a storage provider and its
 // connection details for `gvc init`. preset (from --provider) skips the menu.
 // A nil RemoteConfig means "skip remote for now".
-func promptInitRemote(defaultName, preset string) (*dvc.RemoteConfig, error) {
+func promptInitRemote(defaultName, preset string) (*gvc.RemoteConfig, error) {
 	p := newPrompter()
 	choice := strings.TrimSpace(preset)
 	if choice == "" {
@@ -84,7 +84,7 @@ func promptInitRemote(defaultName, preset string) (*dvc.RemoteConfig, error) {
 		if link == "" {
 			return nil, errors.New("a Google Drive folder link or folder ID is required")
 		}
-		raw := dvc.NormalizeRemoteURL(link)
+		raw := gvc.NormalizeRemoteURL(link)
 		if !strings.HasPrefix(raw, "gdrive://") {
 			if strings.Contains(raw, "://") {
 				return nil, fmt.Errorf("not a Google Drive folder link or folder ID: %q", link)
@@ -98,7 +98,7 @@ func promptInitRemote(defaultName, preset string) (*dvc.RemoteConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &dvc.RemoteConfig{Name: name, URL: raw}, nil
+		return &gvc.RemoteConfig{Name: name, URL: raw}, nil
 
 	case "2", "s3", "r2", "minio", "cloudflare":
 		bucket, err := p.line("Bucket URL (s3://bucket[/prefix])", "")
@@ -126,7 +126,7 @@ func promptInitRemote(defaultName, preset string) (*dvc.RemoteConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &dvc.RemoteConfig{Name: name, URL: bucket, EndpointURL: endpoint, Region: region}, nil
+		return &gvc.RemoteConfig{Name: name, URL: bucket, EndpointURL: endpoint, Region: region}, nil
 
 	case "3", "local", "dir", "path", "filesystem":
 		path, err := p.line("Local directory path (e.g. /mnt/nas/gvc-store, ./store)", "")
@@ -150,7 +150,7 @@ func promptInitRemote(defaultName, preset string) (*dvc.RemoteConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &dvc.RemoteConfig{Name: name, URL: path}, nil
+		return &gvc.RemoteConfig{Name: name, URL: path}, nil
 
 	case "4", "none", "skip", "no", "n":
 		return nil, nil
@@ -161,7 +161,7 @@ func promptInitRemote(defaultName, preset string) (*dvc.RemoteConfig, error) {
 }
 
 // printInitNextSteps prints provider-specific follow-up commands after init.
-func printInitNextSteps(rc *dvc.RemoteConfig) {
+func printInitNextSteps(rc *gvc.RemoteConfig) {
 	if rc == nil {
 		return
 	}

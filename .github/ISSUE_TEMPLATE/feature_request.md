@@ -13,4 +13,4 @@ How should it work from the CLI or config perspective?
 
 ## Constraints check
 - [ ] Keeps zero external Go dependencies (`go.mod` stdlib-only)
-- [ ] Preserves DVC 3.x object storage compatibility (`files/md5/<2>/<30>`, `.dir` manifests)
+- [ ] Preserves canonical CAS object layout (`files/md5/<2>/<30>`, `.dir` manifests)
