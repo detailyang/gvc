@@ -50,9 +50,16 @@ gvc status --cloud path/to/dataset.dvc
 ### New repository (two commands, start to finish)
 
 ```sh
-# 1. Initialize with a Google Drive folder link (or gdrive://<id> / s3://<bucket> / a local directory)
+# 1. Initialize
+# On a terminal, plain `gvc init` prompts for the storage provider:
+#   1) Google Drive  2) S3 / R2  3) Local directory / NAS  4) Skip remote
+gvc init
+# Scripted prompts (skip the menu, still ask for provider details):
+gvc init --provider gdrive     # prompts for folder link + remote name
+gvc init --provider s3         # prompts for bucket URL, endpoint, region, remote name
+gvc init --provider local      # prompts for directory + remote name
+# Non-interactive with a URL (Google Drive folder link, s3://, or local path):
 gvc init https://drive.google.com/drive/folders/<folder_id>
-# or offline / NAS:
 gvc init /mnt/nas/gvc-store
 
 # 2. Authenticate once per machine (Google Drive or S3; skipped for local remotes)
@@ -62,6 +69,8 @@ gvc auth login gdrive --service-account /path/to/sa.json
 # or S3 / Cloudflare R2:
 # gvc init s3://my-bucket/assets --endpoint-url https://<account>.r2.cloudflarestorage.com --region auto
 # gvc auth login s3
+# or seal credentials into the repo for teammates/CI:
+# gvc auth seal --from-file /path/to/creds.json
 
 gvc add assets/
 gvc push assets.dvc
@@ -71,6 +80,8 @@ gvc status data/segments.dvc --cloud
 gvc fsck --cloud
 gvc gc --dry
 ```
+
+`gvc auth seal` needs a configured remote first, because the remote scheme (gdrive/s3) decides what gets sealed; run `gvc init` first or pick the remote with `-r <name>`.
 
 Flags and targets may be interleaved in any order (`gvc push assets.dvc -j 8`, `gvc init s3://bucket --endpoint-url ... --region ...`).
 

@@ -263,6 +263,9 @@ func cmdInit(gf globalFlags, args []string) error {
 	endpoint := fs.String("endpoint-url", "", "custom S3/R2 endpoint URL")
 	region := fs.String("region", "", "S3/R2 region")
 	credHelper := fs.String("credential-helper", "", "external command outputting credentials JSON to stdout")
+	provider := fs.String("provider", "", "choose storage provider interactively: gdrive, s3, local, or none")
+	interactive := fs.Bool("i", false, "prompt for storage provider and remote details")
+	fs.BoolVar(interactive, "interactive", false, "prompt for storage provider and remote details")
 	addCommonFlags(fs, &gf)
 	if err := parseArgs(fs, args); err != nil {
 		return err
@@ -289,23 +292,52 @@ func cmdInit(gf globalFlags, args []string) error {
 		}
 	}
 
+	var rc *dvc.RemoteConfig
+	prompted := false
 	if fs.NArg() > 0 {
 		rawURL := dvc.NormalizeRemoteURL(fs.Arg(0))
 		if !supportedRemoteURL(rawURL) {
 			return fmt.Errorf("unsupported remote URL %q (expected gdrive://<folder_id>, a Google Drive folder URL, s3://<bucket>, or a local directory path)", fs.Arg(0))
 		}
-		rc := &dvc.RemoteConfig{
+		rc = &dvc.RemoteConfig{
 			Name:             *remoteName,
 			URL:              rawURL,
 			EndpointURL:      *endpoint,
 			Region:           *region,
 			CredentialHelper: *credHelper,
 		}
+	} else if strings.TrimSpace(*provider) != "" || *interactive || (!seal.IsCI() && stdinIsTTY()) {
+		prompted = true
+		var err error
+		rc, err = promptInitRemote(*remoteName, *provider)
+		if err != nil {
+			return err
+		}
+		if rc != nil {
+			if rc.EndpointURL == "" {
+				rc.EndpointURL = *endpoint
+			}
+			if rc.Region == "" {
+				rc.Region = *region
+			}
+			if rc.CredentialHelper == "" {
+				rc.CredentialHelper = *credHelper
+			}
+			if !supportedRemoteURL(rc.URL) {
+				return fmt.Errorf("unsupported remote URL %q", rc.URL)
+			}
+		}
+	}
+
+	if rc != nil {
 		if err := dvc.WriteRemoteConfig(cfgPath, true, rc); err != nil {
 			return err
 		}
 		if !gf.quiet {
 			fmt.Printf("Initialized gvc repository in %s with default remote %s -> %s\n", dvcDir, rc.Name, rc.URL)
+			if prompted {
+				printInitNextSteps(rc)
+			}
 		}
 		return nil
 	}
@@ -1355,7 +1387,9 @@ Usage:
   gvc [global flags] <command> [args...]
 
 Commands:
-  init [remote-url]          Initialize .dvc/ (gdrive://, Drive URL, s3://, or local directory)
+  init [options] [remote-url]  Initialize .dvc/ (gdrive://, Drive URL, s3://, or local directory)
+                             without a URL on a TTY (or with -i / --provider <gdrive|s3|local|none>)
+                             it prompts for the storage provider and remote details
   auth <cmd>                 Manage auth: seal, unlock, export, grant, recipients, login, status, logout
   add <path>...              Hash files/dirs into CAS cache and write .dvc pointers
   push [target.dvc...]       Upload tracked objects to remote (gdrive://, s3://, local)

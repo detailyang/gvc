@@ -71,14 +71,36 @@ func hermeticEnv() []string {
 
 func runGVC(t *testing.T, dir string, env []string, args ...string) cmdResult {
 	t.Helper()
+	return runCommand(t, dir, env, nil, args...)
+}
+
+func runGVCIn(t *testing.T, dir string, env []string, stdin string, args ...string) cmdResult {
+	t.Helper()
+	return runCommand(t, dir, env, strings.NewReader(stdin), args...)
+}
+
+func runCommand(t *testing.T, dir string, env []string, stdin io.Reader, args ...string) cmdResult {
+	t.Helper()
 	cmd := exec.Command(gvcBin, args...)
 	cmd.Dir = dir
 	cmd.Env = append(hermeticEnv(), env...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	err := cmd.Run()
 	return cmdResult{stdout: out.String(), stderr: errb.String(), err: err}
+}
+
+func readFileString(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(data)
 }
 
 func mustOK(t *testing.T, res cmdResult, what string) cmdResult {
@@ -809,4 +831,95 @@ func TestE2ES3RemoteRoundTrip(t *testing.T) {
 		t.Fatalf("big.bin md5 = %s", got)
 	}
 	mustOK(t, runGVC(t, repo, s3Env, "fsck", "--cloud"), "fsck --cloud s3")
+}
+
+func TestE2EInteractiveInitPicksProvider(t *testing.T) {
+	root := t.TempDir()
+
+	// 1) menu -> Google Drive (folder link with query string, custom remote name).
+	gd := filepath.Join(root, "gd")
+	if err := os.MkdirAll(gd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := mustOK(t, runGVCIn(t, gd, nil,
+		"1\nhttps://drive.google.com/drive/folders/FOLDER123?usp=sharing\nassets\n",
+		"init", "-i"), "init -i gdrive")
+	mustContain(t, res.stdout, "Select storage provider", "init menu")
+	mustContain(t, res.stdout, "Next: gvc auth login gdrive", "init gdrive hint")
+	cfg := readFileString(t, filepath.Join(gd, ".dvc", "config"))
+	for _, want := range []string{"remote = assets", `['remote "assets"']`, "url = gdrive://FOLDER123"} {
+		mustContain(t, cfg, want, "gdrive config")
+	}
+
+	// 2) --provider s3 skips the menu; endpoint/region answered at the prompt.
+	s3repo := filepath.Join(root, "s3")
+	if err := os.MkdirAll(s3repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res = mustOK(t, runGVCIn(t, s3repo, nil,
+		"s3://mybucket/assets\nhttps://acct.r2.cloudflarestorage.com\nauto\nr2\n",
+		"init", "--provider", "s3"), "init --provider s3")
+	if strings.Contains(res.stdout, "Select storage provider") {
+		t.Fatalf("--provider s3 must skip the provider menu, got:\n%s", res.stdout)
+	}
+	cfg = readFileString(t, filepath.Join(s3repo, ".dvc", "config"))
+	for _, want := range []string{
+		"remote = r2",
+		"url = s3://mybucket/assets",
+		"endpointurl = https://acct.r2.cloudflarestorage.com",
+		"region = auto",
+	} {
+		mustContain(t, cfg, want, "s3 config")
+	}
+
+	// 3) --provider local; a plain relative name becomes ./name.
+	loc := filepath.Join(root, "local")
+	if err := os.MkdirAll(loc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVCIn(t, loc, nil, "store\nnas\n", "init", "--provider", "local"), "init --provider local")
+	cfg = readFileString(t, filepath.Join(loc, ".dvc", "config"))
+	for _, want := range []string{"remote = nas", "url = ./store"} {
+		mustContain(t, cfg, want, "local config")
+	}
+
+	// 4) --provider gdrive with a bare folder ID and default remote name.
+	gid := filepath.Join(root, "gid")
+	if err := os.MkdirAll(gid, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVCIn(t, gid, nil, "FOLDER999\n\n", "init", "--provider", "gdrive"), "init --provider gdrive")
+	cfg = readFileString(t, filepath.Join(gid, ".dvc", "config"))
+	for _, want := range []string{"remote = origin", "url = gdrive://FOLDER999"} {
+		mustContain(t, cfg, want, "gdrive bare id config")
+	}
+
+	// 5) menu option 4 skips remote setup entirely.
+	skip := filepath.Join(root, "skip")
+	if err := os.MkdirAll(skip, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res = mustOK(t, runGVCIn(t, skip, nil, "4\n", "init", "-i"), "init -i skip")
+	mustContain(t, res.stdout, "Initialized DVC-compatible gvc repository", "init skip output")
+	cfg = readFileString(t, filepath.Join(skip, ".dvc", "config"))
+	if strings.Contains(cfg, "remote") {
+		t.Fatalf("skip must not write a remote, config:\n%s", cfg)
+	}
+
+	// 6) unknown provider fails fast.
+	bad := filepath.Join(root, "bad")
+	if err := os.MkdirAll(bad, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustFail(t, runGVCIn(t, bad, nil, "9\n", "init", "-i"), "init unknown provider", "unknown provider")
+}
+
+func TestE2ESealWithoutRemotePointsToInit(t *testing.T) {
+	repo := t.TempDir()
+	mustOK(t, runGVC(t, repo, nil, "init"), "bare init")
+	creds := filepath.Join(repo, "creds.json")
+	writeFile(t, creds, []byte(`{"client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`))
+	res := runGVC(t, repo, nil, "auth", "seal", "--from-file", creds)
+	mustFail(t, res, "auth seal without remote", "no default remote configured")
+	mustContain(t, res.stdout+res.stderr, "gvc init", "auth seal without remote hint")
 }

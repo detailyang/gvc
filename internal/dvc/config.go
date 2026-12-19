@@ -133,7 +133,7 @@ func (c *Config) DefaultRemote(name string) (*RemoteConfig, error) {
 				return r, nil
 			}
 		}
-		return nil, errors.New("no default remote configured (set [core] remote = <name> or pass -r <name>)")
+		return nil, errors.New("no default remote configured (run `gvc init <remote-url>` or `gvc remote add -d <name> <url>`, or pass -r <name>)")
 	}
 	r, ok := c.Remotes[name]
 	if !ok {
