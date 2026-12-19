@@ -46,8 +46,9 @@ func (e *Engine) Add(targetPath string) (string, dvc.Out, error) {
 	if err != nil {
 		return "", dvc.Out{}, err
 	}
-	abs = filepath.Clean(abs)
-	if root := filepath.Clean(e.RepoRoot); e.RepoRoot != "" {
+	abs = canonicalPath(abs)
+	if e.RepoRoot != "" {
+		root := canonicalPath(e.RepoRoot)
 		rel, relErr := filepath.Rel(root, abs)
 		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			if relErr == nil && rel == "." {
@@ -811,4 +812,15 @@ func runPool(ctx context.Context, workers int, items []string, fn func(context.C
 	}
 	wg.Wait()
 	return firstErr
+}
+
+func canonicalPath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		return filepath.Join(filepath.Clean(dir), filepath.Base(clean))
+	}
+	return clean
 }
