@@ -701,3 +701,90 @@ func TestGDriveWalkObjectsAndDelete(t *testing.T) {
 		t.Fatal("object still exists after GDrive Delete")
 	}
 }
+
+func TestGDriveExistsDistinguishesAbsenceFromLookupError(t *testing.T) {
+	var mu sync.Mutex
+	failList := false
+	nodes := map[string]struct {
+		parent, name, mime string
+	}{
+		"root-folder": {name: "root", mime: gdriveFolderMIME},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok-exists",
+				"expires_in":   3600,
+			})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok-exists" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/api/files" && r.Method == http.MethodGet {
+			mu.Lock()
+			fail := failList
+			mu.Unlock()
+			if fail {
+				http.Error(w, "backend unavailable", http.StatusInternalServerError)
+				return
+			}
+			q := r.URL.Query().Get("q")
+			mu.Lock()
+			var matches []map[string]string
+			for id, n := range nodes {
+				if !strings.Contains(q, "'"+n.parent+"' in parents") {
+					continue
+				}
+				if strings.Contains(q, "name = '") && !strings.Contains(q, "name = '"+n.name+"'") {
+					continue
+				}
+				if strings.Contains(q, "mimeType = '"+gdriveFolderMIME+"'") && n.mime != gdriveFolderMIME {
+					continue
+				}
+				if strings.Contains(q, "mimeType != '"+gdriveFolderMIME+"'") && n.mime == gdriveFolderMIME {
+					continue
+				}
+				matches = append(matches, map[string]string{"id": id, "name": n.name})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": matches})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	gd, err := NewGDrive("gdrive://root-folder", &auth.GDriveCredentials{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RefreshToken: "rtok",
+		Source:       "test",
+	}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gd.apiBase = srv.URL + "/api"
+	gd.tokenURL = srv.URL + "/token"
+	gd.retryBase = time.Millisecond
+
+	ctx := context.Background()
+	hash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	ok, err := gd.Exists(ctx, hash)
+	if err != nil || ok {
+		t.Fatalf("Exists missing object = ok=%v err=%v, want false, nil", ok, err)
+	}
+
+	mu.Lock()
+	failList = true
+	mu.Unlock()
+	ok, err = gd.Exists(ctx, hash)
+	if err == nil {
+		t.Fatalf("Exists during Drive lookup failure = ok=%v err=nil, want error", ok)
+	}
+	if ok {
+		t.Fatal("Exists reported present after lookup failure")
+	}
+}

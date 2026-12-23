@@ -1294,6 +1294,51 @@ func TestE2EGCMissingDirManifests(t *testing.T) {
 	}
 }
 
+func TestE2EGCWarnsWhenCloudWalkFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission-denied walk requires a non-root user")
+	}
+
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	remoteDir := filepath.Join(root, "remote")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVC(t, repo, nil, "init", remoteDir), "init")
+
+	writeFile(t, filepath.Join(repo, "keep", "keep.bin"), []byte("keep-member"))
+	writeFile(t, filepath.Join(repo, "lost", "lost.bin"), []byte("lost-member"))
+	mustOK(t, runGVC(t, repo, nil, "add", "keep", "lost"), "add dirs")
+	mustOK(t, runGVC(t, repo, nil, "push"), "push dirs")
+
+	lostManifest := pointerMD5(t, filepath.Join(repo, "lost.gvc"))
+	keepMember := md5Bytes([]byte("keep-member"))
+	lostMember := md5Bytes([]byte("lost-member"))
+	removeCacheObject(t, repo, lostManifest)
+	removeRemoteObject(t, remoteDir, lostManifest)
+
+	md5Root := filepath.Join(remoteDir, "files", "md5")
+	if err := os.Chmod(md5Root, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(md5Root, 0o755) })
+
+	res := runGVC(t, repo, nil, "gc", "--cloud", "--workspace", "--dry")
+	mustFail(t, res, "cloud gc dry with unreadable remote listing", "")
+	mustContain(t, res.stderr, lostManifest, "failed cloud gc still warns about lost manifest")
+	mustContain(t, res.stderr, "may be deleted as unreferenced", "failed cloud gc warning explains member risk")
+	if err := os.Chmod(md5Root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(remoteObjectPath(remoteDir, lostMember)); err != nil {
+		t.Fatalf("failed dry-run deleted lost member: %v", err)
+	}
+	if _, err := os.Stat(remoteObjectPath(remoteDir, keepMember)); err != nil {
+		t.Fatalf("failed dry-run deleted kept member: %v", err)
+	}
+}
+
 func pointerMD5(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)

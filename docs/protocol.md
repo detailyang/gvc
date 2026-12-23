@@ -73,6 +73,8 @@ path (resolved against the repository root), `~/` path, `file://<path>`,
   Cloud GC reads a missing local `.dir` manifest from the remote when possible. If the
   manifest is absent locally and on the remote, GC warns, keeps the manifest hash, and
   cannot preserve that directory's members; those members are treated as unreferenced.
+  Warnings are emitted before deletion. A remote lookup error aborts GC; only a
+  successful negative existence check counts as absence.
   Local-only GC still requires every preserved manifest to be present in the cache.
 - Pointer `path` values and `.dir` manifest `relpath` values are untrusted:
   `checkout` rejects absolute paths and any path that escapes the repository

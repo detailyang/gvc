@@ -26,6 +26,7 @@ type Engine struct {
 	Remote   remote.Backend
 	Jobs     int
 	Out      io.Writer
+	Warn     io.Writer // optional; GC writes lost-manifest warnings here before deleting
 }
 
 func (e *Engine) jobs() int {
@@ -797,7 +798,9 @@ func (e *Engine) GCWithOptions(ctx context.Context, pointerPaths []string, opts 
 			return res, missingManifestsError(missing)
 		}
 		// Cloud GC confirmed each missing manifest is also absent on the
-		// remote. Continue with an incomplete keep set; callers must warn.
+		// remote. Warn before any deletion so a later listing/delete failure
+		// still tells the operator which directories were excluded from retention.
+		e.warnMissingManifests(missing)
 	}
 
 	// 1. Local cache GC.
@@ -879,6 +882,16 @@ func (e *Engine) GCWithOptions(ctx context.Context, pointerPaths []string, opts 
 	}
 
 	return res, nil
+}
+
+func (e *Engine) warnMissingManifests(missing []MissingManifest) {
+	if e.Warn == nil || len(missing) == 0 {
+		return
+	}
+	for _, m := range missing {
+		fmt.Fprintf(e.Warn, "gvc: warning: dir manifest %s for %s is missing from local cache and remote; member objects of this directory cannot be preserved and may be deleted as unreferenced\n", m.Hash, m.Source)
+	}
+	fmt.Fprintf(e.Warn, "gvc: warning: %d preserved directory manifest(s) unreadable; review the deletion list before removing objects\n", len(missing))
 }
 
 func missingManifestsError(missing []MissingManifest) error {
