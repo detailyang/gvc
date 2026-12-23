@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/detailyang/gvc/internal/auth"
@@ -659,6 +661,10 @@ func cmdAuthUnlock(gf globalFlags, args []string) error {
 	fs := flag.NewFlagSet("auth unlock", flag.ContinueOnError)
 	keyFlag := fs.String("key", "", "master key or passphrase (defaults to GVC_KEY / GVC_PASSWORD or prompt)")
 	passwordFlag := fs.String("password", "", "repository password (alias for --key)")
+	serverFlag := fs.Bool("server", false, "start a temporary local HTTP server to enter the password/key in a browser")
+	listenFlag := fs.String("listen", "", "listen address for --server (default 127.0.0.1:0, e.g. 0.0.0.0:8787)")
+	timeoutFlag := fs.Duration("timeout", 5*time.Minute, "timeout for --server (0 disables timeout)")
+	addCommonFlags(fs, &gf)
 	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
@@ -671,28 +677,48 @@ func cmdAuthUnlock(gf globalFlags, args []string) error {
 	if err != nil {
 		return err
 	}
-	secret := strings.TrimSpace(*keyFlag)
-	if secret == "" {
-		secret = strings.TrimSpace(*passwordFlag)
-	}
-	if secret == "" {
-		secret = strings.TrimSpace(os.Getenv("GVC_KEY"))
-	}
-	if secret == "" {
-		secret = strings.TrimSpace(os.Getenv("GVC_PASSWORD"))
-	}
-	if secret == "" {
-		if seal.IsCI() {
-			return errors.New("non-interactive CI environment detected: set GVC_PASSWORD or GVC_KEY (or pass --key)")
+
+	useServer := *serverFlag || strings.TrimSpace(*listenFlag) != ""
+	var secret string
+	if useServer {
+		if strings.TrimSpace(*keyFlag) != "" || strings.TrimSpace(*passwordFlag) != "" {
+			return errors.New("cannot combine --server/--listen with --key or --password")
 		}
-		pw, err := seal.PromptPassword("Password or key for .gvc/credentials.enc: ")
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		secret, err = seal.PromptSecretViaServer(ctx, env, seal.UnlockServerOptions{
+			ListenAddr: *listenFlag,
+			Timeout:    *timeoutFlag,
+			RepoLabel:  filepath.Base(eng.RepoRoot),
+			Out:        os.Stdout,
+		})
 		if err != nil {
 			return err
 		}
-		secret = strings.TrimSpace(pw)
-	}
-	if _, _, err := seal.UnsealWithKey(env, secret); err != nil {
-		return err
+	} else {
+		secret = strings.TrimSpace(*keyFlag)
+		if secret == "" {
+			secret = strings.TrimSpace(*passwordFlag)
+		}
+		if secret == "" {
+			secret = strings.TrimSpace(os.Getenv("GVC_KEY"))
+		}
+		if secret == "" {
+			secret = strings.TrimSpace(os.Getenv("GVC_PASSWORD"))
+		}
+		if secret == "" {
+			if seal.IsCI() {
+				return errors.New("non-interactive CI environment detected: set GVC_PASSWORD or GVC_KEY (or pass --key or --server)")
+			}
+			pw, err := seal.PromptPassword("Password or key for .gvc/credentials.enc: ")
+			if err != nil {
+				return err
+			}
+			secret = strings.TrimSpace(pw)
+		}
+		if _, _, err := seal.UnsealWithKey(env, secret); err != nil {
+			return err
+		}
 	}
 	saved, err := seal.SaveCachedKey(env.RepoID, secret)
 	if err != nil {

@@ -11,14 +11,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 var gvcBin string
@@ -1390,5 +1393,121 @@ func removeCacheObject(t *testing.T, repo, hash string) {
 	}
 	if err := os.Remove(p); err != nil {
 		t.Fatalf("remove cache object %s: %v", hash, err)
+	}
+}
+
+func TestE2EAuthUnlockServer(t *testing.T) {
+	tmp := t.TempDir()
+	homeSeal := filepath.Join(tmp, "home-seal")
+	homeCloud := filepath.Join(tmp, "home-cloud")
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	envSeal := []string{"HOME=" + homeSeal}
+	mustOK(t, runGVC(t, repo, envSeal, "init", "s3://demo-bucket/prefix"), "init")
+
+	credsPath := filepath.Join(tmp, "s3-creds.json")
+	credsJSON := `{"scheme":"s3","access_key_id":"AKIA_SERVER_TEST","secret_access_key":"SECRET_SERVER_TEST","region":"us-east-1"}`
+	if err := os.WriteFile(credsPath, []byte(credsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, runGVC(t, repo, envSeal, "auth", "seal", "--from-file", credsPath, "--password", "cloud-pass-99"), "auth seal")
+
+	// Start `gvc auth unlock --server` in a fresh headless/CI home without stdin.
+	cmd := exec.Command(gvcBin, "auth", "unlock", "--server", "--listen", "127.0.0.1:0", "--timeout", "15s")
+	cmd.Dir = repo
+	cmd.Env = hermeticEnv([]string{"HOME=" + homeCloud, "CI=true"})
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start unlock --server: %v", err)
+	}
+
+	urlCh := make(chan string, 1)
+	var stdoutAll bytes.Buffer
+	go func() {
+		buf := make([]byte, 4096)
+		re := regexp.MustCompile(`http://127\.0\.0\.1:\d+/`)
+		for {
+			n, rerr := stdoutPipe.Read(buf)
+			if n > 0 {
+				stdoutAll.Write(buf[:n])
+				if m := re.FindString(stdoutAll.String()); m != "" {
+					select {
+					case urlCh <- m:
+					default:
+					}
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	var unlockURL string
+	select {
+	case unlockURL = <-urlCh:
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("timed out waiting for unlock URL; stdout=%q stderr=%q", stdoutAll.String(), stderrBuf.String())
+	}
+
+	resp, err := http.Get(unlockURL)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("GET %s: %v", unlockURL, err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = cmd.Process.Kill()
+		t.Fatalf("GET status = %d, want 200", resp.StatusCode)
+	}
+	m := regexp.MustCompile(`name="csrf" value="([0-9a-f]+)"`).FindSubmatch(body)
+	if len(m) != 2 {
+		_ = cmd.Process.Kill()
+		t.Fatalf("missing csrf token in form: %s", body)
+	}
+	csrf := string(m[1])
+
+	// Wrong password returns 401 and keeps server alive.
+	badResp, err := http.PostForm(unlockURL, url.Values{"csrf": {csrf}, "secret": {"wrong"}})
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("POST wrong password: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		_ = cmd.Process.Kill()
+		t.Fatalf("wrong password status = %d, want 401", badResp.StatusCode)
+	}
+
+	// Correct password returns 200 and causes the CLI to cache the key and exit 0.
+	okResp, err := http.PostForm(unlockURL, url.Values{"csrf": {csrf}, "secret": {"cloud-pass-99"}})
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("POST valid password: %v", err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		_ = cmd.Process.Kill()
+		t.Fatalf("valid password status = %d, want 200", okResp.StatusCode)
+	}
+
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("unlock --server exited with error: %v\nstdout: %s\nstderr: %s", err, stdoutAll.String(), stderrBuf.String())
+	}
+
+	// Verify the key was cached in homeCloud.
+	exp := mustOK(t, runGVC(t, repo, []string{"HOME=" + homeCloud}, "auth", "export", "--raw"), "auth export")
+	if strings.TrimSpace(exp.stdout) != "cloud-pass-99" {
+		t.Fatalf("cached key = %q, want cloud-pass-99", strings.TrimSpace(exp.stdout))
 	}
 }

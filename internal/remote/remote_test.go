@@ -916,6 +916,16 @@ func TestGDriveMissingSubpathExistsThenFirstPut(t *testing.T) {
 	if err != nil || ok {
 		t.Fatalf("Exists on missing subpath = ok=%v err=%v, want false, nil", ok, err)
 	}
+	walked := 0
+	if err := gd.WalkObjects(ctx, func(Object) error {
+		walked++
+		return nil
+	}); err != nil || walked != 0 {
+		t.Fatalf("WalkObjects on missing subpath = walked=%d err=%v, want 0, nil", walked, err)
+	}
+	if err := gd.Delete(ctx, hash); err != nil {
+		t.Fatalf("Delete on missing subpath = %v, want nil", err)
+	}
 
 	src := filepath.Join(t.TempDir(), "asset.bin")
 	if err := os.WriteFile(src, payload, 0o644); err != nil {
@@ -952,5 +962,11 @@ func TestGDriveMissingSubpathExistsThenFirstPut(t *testing.T) {
 	}
 	if ok {
 		t.Fatal("Exists reported present after lookup failure")
+	}
+	if err := gd.WalkObjects(ctx, func(Object) error { return nil }); err == nil {
+		t.Fatal("WalkObjects during Drive lookup failure = nil, want error")
+	}
+	if err := gd.Delete(ctx, hash); err == nil {
+		t.Fatal("Delete during Drive lookup failure = nil, want error")
 	}
 }

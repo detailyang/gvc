@@ -795,6 +795,9 @@ func (g *GDrive) WalkObjects(ctx context.Context, fn func(Object) error) error {
 	}
 
 	if md5Root, err := g.resolveMD5Root(ctx, false); err != nil {
+		if errors.Is(err, errGDriveSubpathNotFound) {
+			return nil
+		}
 		return err
 	} else if md5Root != "" {
 		if err := walkParent(md5Root); err != nil {
@@ -802,6 +805,9 @@ func (g *GDrive) WalkObjects(ctx context.Context, fn func(Object) error) error {
 		}
 	}
 	if baseID, err := g.resolveBaseFolder(ctx, false); err != nil {
+		if errors.Is(err, errGDriveSubpathNotFound) {
+			return nil
+		}
 		return err
 	} else if baseID != "" {
 		if err := walkParent(baseID); err != nil {
@@ -820,6 +826,9 @@ func (g *GDrive) Delete(ctx context.Context, hash string) error {
 	}
 	var ids []string
 	if md5Root, err := g.resolveMD5Root(ctx, false); err != nil {
+		if errors.Is(err, errGDriveSubpathNotFound) {
+			return nil
+		}
 		return err
 	} else if md5Root != "" {
 		if shardID, err := g.lookupOrCreateFolder(ctx, md5Root, prefix, false); err != nil {
@@ -833,6 +842,9 @@ func (g *GDrive) Delete(ctx context.Context, hash string) error {
 		}
 	}
 	if baseID, err := g.resolveBaseFolder(ctx, false); err != nil {
+		if errors.Is(err, errGDriveSubpathNotFound) {
+			return nil
+		}
 		return err
 	} else if baseID != "" {
 		if shardID, err := g.lookupOrCreateFolder(ctx, baseID, prefix, false); err != nil {
