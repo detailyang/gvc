@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
 ### Added
 - `gvc auth unlock --server` (with `--listen` and `--timeout`) to start a temporary one-time local HTTP unlock page for headless or cloud browser environments without interactive stdin/TTY, featuring CSRF protection, strict no-cache/framing headers, retry on invalid password, and automatic shutdown after caching the key.
 
