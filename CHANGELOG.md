@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+### Fixed
+- `gvc auth unlock --server` now omits the hardcoded `action="/"` on the unlock form so submissions stay on the current URL behind subpath reverse proxies (e.g. `/proxy/8787/`).
+- `gvc auth unlock --server` now enforces a failed-attempt limit (default 10), returning HTTP `429` and shutting down after repeated invalid passwords.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
