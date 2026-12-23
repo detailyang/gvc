@@ -226,3 +226,82 @@ func (l *Local) List(context.Context) ([]string, error) {
 	sort.Strings(keys)
 	return keys, nil
 }
+
+// WalkObjects visits every CAS object in the local remote (canonical files/md5
+// and legacy flat layouts), deduplicating hashes that appear in both.
+func (l *Local) WalkObjects(ctx context.Context, fn func(Object) error) error {
+	seen := make(map[string]bool)
+	walkLayout := func(layoutRoot string) error {
+		entries, err := os.ReadDir(layoutRoot)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		for _, de := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			prefix := de.Name()
+			if !de.IsDir() || len(prefix) != 2 || !isHexString(prefix) {
+				continue
+			}
+			dir := filepath.Join(layoutRoot, prefix)
+			files, err := os.ReadDir(dir)
+			if err != nil {
+				return err
+			}
+			for _, fe := range files {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if fe.IsDir() {
+					continue
+				}
+				name := fe.Name()
+				base := strings.TrimSuffix(name, ".dir")
+				if len(base) != 30 || !isHexString(base) {
+					continue
+				}
+				hash := prefix + name
+				if seen[hash] {
+					continue
+				}
+				info, err := fe.Info()
+				if err != nil {
+					continue
+				}
+				seen[hash] = true
+				if err := fn(Object{Hash: hash, Size: info.Size()}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walkLayout(filepath.Join(l.root, "files", "md5")); err != nil {
+		return err
+	}
+	return walkLayout(l.root)
+}
+
+// Delete removes hash from both canonical and legacy locations if present.
+func (l *Local) Delete(_ context.Context, hash string) error {
+	for _, legacy := range []bool{false, true} {
+		p, err := l.objectPath(hash, legacy)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(p); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			_ = os.Chmod(p, 0o644)
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}

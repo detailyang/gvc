@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- `gvc remove` (`rm`) command to untrack `*.gvc` pointer files, clean adjacent `.gitignore` entries, and optionally delete materialized workspace outputs via `--outs` without mutating cache or remote objects.
+- Remote/cloud garbage collection (`gvc gc --cloud`) across Google Drive, S3/R2, and local directory remotes, with `WalkObjects` and `Delete` backend support covering both canonical (`files/md5/<2>/<30>[.dir]`) and legacy (`<2>/<30>[.dir]`) layouts.
+- Git-aware GC retention scopes (`--workspace`, `--all-branches`, `--all-tags`, `--all-commits`), remote `.dir` manifest fallback for historical pointers, mandatory `--force` safety guard for live remote deletion, and sibling Git worktree preservation when using a shared `GVC_CACHE_DIR`.
+
 ## [0.2.0] - 2026-12-20
 
 ### Changed

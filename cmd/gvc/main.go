@@ -94,6 +94,8 @@ func run(args []string) error {
 		return cmdAuth(gf, cmdArgs)
 	case "add":
 		return cmdAdd(gf, cmdArgs)
+	case "remove", "rm":
+		return cmdRemove(gf, cmdArgs)
 	case "push":
 		return cmdPush(gf, cmdArgs)
 	case "pull":
@@ -1226,15 +1228,16 @@ func cmdFSCK(gf globalFlags, args []string) error {
 	return nil
 }
 
-func cmdGC(gf globalFlags, args []string) error {
-	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
-	dry := fs.Bool("dry", false, "report unreferenced objects without deleting them")
-	fs.BoolVar(dry, "n", false, "report unreferenced objects without deleting them")
+func cmdRemove(gf globalFlags, args []string) error {
+	fs := flag.NewFlagSet("remove", flag.ContinueOnError)
+	outs := fs.Bool("outs", false, "also delete the materialized workspace files/directories")
 	addCommonFlags(fs, &gf)
 	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
-	ctx := context.Background()
+	if fs.NArg() == 0 {
+		return errors.New("usage: gvc remove [--outs] <target.gvc>...")
+	}
 	eng, _, err := openLocalEngine(gf)
 	if err != nil {
 		return err
@@ -1243,7 +1246,95 @@ func cmdGC(gf globalFlags, args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := eng.GC(ctx, ptrs, *dry)
+	if len(ptrs) == 0 {
+		return fmt.Errorf("no .gvc pointers matched %v", fs.Args())
+	}
+	res, err := eng.Remove(ptrs, *outs)
+	if err != nil {
+		return err
+	}
+	if !gf.quiet {
+		if *outs {
+			fmt.Printf("removed %d pointer(s) and %d output(s)\n", res.PointersRemoved, res.OutsRemoved)
+		} else {
+			fmt.Printf("removed %d pointer(s) (workspace outputs kept; pass --outs to delete them)\n", res.PointersRemoved)
+		}
+	}
+	return nil
+}
+
+func cmdGC(gf globalFlags, args []string) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	dry := fs.Bool("dry", false, "report unreferenced objects without deleting them")
+	fs.BoolVar(dry, "n", false, "report unreferenced objects without deleting them")
+	cloud := fs.Bool("cloud", false, "also garbage-collect unreferenced objects on the remote")
+	fs.BoolVar(cloud, "c", false, "also garbage-collect unreferenced objects on the remote")
+	workspace := fs.Bool("workspace", false, "preserve objects referenced in the current workspace")
+	fs.BoolVar(workspace, "w", false, "preserve objects referenced in the current workspace")
+	allBranches := fs.Bool("all-branches", false, "preserve objects referenced across all local git branches")
+	fs.BoolVar(allBranches, "a", false, "preserve objects referenced across all local git branches")
+	allTags := fs.Bool("all-tags", false, "preserve objects referenced across all git tags")
+	fs.BoolVar(allTags, "T", false, "preserve objects referenced across all git tags")
+	allCommits := fs.Bool("all-commits", false, "preserve objects referenced across all git commits")
+	fs.BoolVar(allCommits, "A", false, "preserve objects referenced across all git commits")
+	force := fs.Bool("force", false, "required to actually delete remote objects with --cloud")
+	fs.BoolVar(force, "f", false, "required to actually delete remote objects with --cloud")
+	addCommonFlags(fs, &gf)
+	if err := parseArgs(fs, args); err != nil {
+		return err
+	}
+
+	hasGitScope := *allBranches || *allTags || *allCommits
+	hasAnyScope := *workspace || hasGitScope
+
+	if *cloud {
+		if !hasAnyScope {
+			return errors.New("refusing cloud gc without an explicit scope: pass at least one of --workspace, --all-branches, --all-tags, or --all-commits (tip: preview with --dry first)")
+		}
+		if fs.NArg() > 0 {
+			return errors.New("cannot restrict gc to specific target paths when --cloud is set")
+		}
+		if !*dry && !*force {
+			return errors.New("refusing to delete remote objects without --force (run with --dry to preview first)")
+		}
+	} else {
+		if hasGitScope && fs.NArg() > 0 {
+			return errors.New("cannot combine git history flags (--all-branches/--all-tags/--all-commits) with specific target paths")
+		}
+		if !hasAnyScope {
+			*workspace = true
+		}
+	}
+
+	ctx := context.Background()
+	eng, cfg, err := openLocalEngine(gf)
+	if err != nil {
+		return err
+	}
+	if *cloud {
+		if err := attachRemote(ctx, eng, cfg, gf); err != nil {
+			return err
+		}
+	}
+
+	var ptrs []string
+	if *workspace {
+		ptrs, err = eng.ResolveTargets(fs.Args())
+		if err != nil {
+			return err
+		}
+	}
+
+	opts := engine.GCOptions{
+		DryRun:        *dry,
+		Cloud:         *cloud,
+		Workspace:     *workspace,
+		AllBranches:   *allBranches,
+		AllTags:       *allTags,
+		AllCommits:    *allCommits,
+		ExplicitScope: fs.NArg() > 0,
+	}
+	res, err := eng.GCWithOptions(ctx, ptrs, opts)
 	if err != nil {
 		return err
 	}
@@ -1256,6 +1347,14 @@ func cmdGC(gf globalFlags, args []string) error {
 		if *dry {
 			for _, h := range res.RemovedList {
 				fmt.Printf("  %s\n", h)
+			}
+		}
+		if *cloud {
+			fmt.Printf("gc (cloud): %s %d object(s) (%d bytes), %d kept\n", verb, res.CloudRemoved, res.CloudFreedBytes, res.CloudKeep)
+			if *dry {
+				for _, h := range res.CloudRemovedList {
+					fmt.Printf("  %s\n", h)
+				}
 			}
 		}
 	}
@@ -1392,13 +1491,16 @@ Commands:
                              it prompts for the storage provider and remote details
   auth <cmd>                 Manage auth: seal, unlock, export, grant, recipients, login, status, logout
   add <path>...              Hash files/dirs into CAS cache and write .gvc pointers
+  remove [--outs] <target>   Untrack .gvc pointers and clean .gitignore (alias: rm)
   push [target.gvc...]       Upload tracked objects to remote (gdrive://, s3://, local)
   pull [target.gvc...]       Fetch objects from remote and checkout to workspace
   fetch [target.gvc...]      Download objects into local cache without checkout
   checkout [target.gvc...]   Materialize cached objects into workspace
   status [--cloud] [target]  Show cache and optional remote sync status
   fsck [--cloud] [target]    Verify cache/remote object integrity (full MD5 check)
-  gc [--dry] [target]        Remove cache objects unreferenced by .gvc pointers
+  gc [options] [target]      Prune unreferenced cache and optional --cloud remote objects
+                             (--dry, --cloud, --workspace, --all-branches, --all-tags,
+                              --all-commits, --force)
   check                      Verify remote connectivity and auth (read-only)
   list-url [remote://name]   List top-level entries on the remote
   remote <list|add>          List or configure remotes

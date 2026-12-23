@@ -168,3 +168,66 @@ func TestOpenDispatchesLocalRemote(t *testing.T) {
 		t.Fatalf("Scheme = %q, want local", backend.Scheme())
 	}
 }
+
+func TestLocalWalkObjectsAndDelete(t *testing.T) {
+	repoRoot := t.TempDir()
+	remoteRoot := filepath.Join(t.TempDir(), "store")
+	ctx := context.Background()
+
+	loc, err := NewLocal(remoteRoot, repoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p1 := []byte("canonical-object-1")
+	h1 := md5Hex(p1)
+	src1 := filepath.Join(t.TempDir(), "o1")
+	if err := os.WriteFile(src1, p1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := loc.Put(ctx, h1, src1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy flat object + non-CAS junk file (must be ignored by WalkObjects).
+	p2 := []byte("legacy-object-2")
+	h2 := md5Hex(p2)
+	legacyPath := filepath.Join(remoteRoot, h2[:2], h2[2:])
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, p2, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteRoot, "README.txt"), []byte("ignore me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]int64{}
+	if err := loc.WalkObjects(ctx, func(obj Object) error {
+		seen[obj.Hash] = obj.Size
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkObjects: %v", err)
+	}
+	if len(seen) != 2 || seen[h1] != int64(len(p1)) || seen[h2] != int64(len(p2)) {
+		t.Fatalf("WalkObjects = %v, want {%s:%d, %s:%d}", seen, h1, len(p1), h2, len(p2))
+	}
+
+	if err := loc.Delete(ctx, h1); err != nil {
+		t.Fatalf("Delete canonical: %v", err)
+	}
+	if err := loc.Delete(ctx, h2); err != nil {
+		t.Fatalf("Delete legacy: %v", err)
+	}
+	// Deleting a missing hash is a no-op.
+	if err := loc.Delete(ctx, h1); err != nil {
+		t.Fatalf("Delete missing: %v", err)
+	}
+	if ok, _ := loc.Exists(ctx, h1); ok {
+		t.Fatal("h1 still exists after Delete")
+	}
+	if ok, _ := loc.Exists(ctx, h2); ok {
+		t.Fatal("h2 still exists after Delete")
+	}
+}

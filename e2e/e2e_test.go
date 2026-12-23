@@ -1136,3 +1136,87 @@ func TestE2EProxyFailFastAndNoProxyBypass(t *testing.T) {
 	// --no-proxy bypasses the dead env proxy and reaches the local stub cleanly.
 	mustOK(t, runGVC(t, repo, deadProxyEnv, "--no-proxy", "check"), "check with --no-proxy")
 }
+
+func TestE2ERemoveAndCloudGC(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	remoteDir := filepath.Join(root, "remote")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	gitRun("init", "-b", "main")
+	mustOK(t, runGVC(t, repo, nil, "init", remoteDir), "init")
+
+	// Add and push keep.bin on main.
+	writeFile(t, filepath.Join(repo, "keep.bin"), []byte("keep-on-main"))
+	mustOK(t, runGVC(t, repo, nil, "add", "keep.bin"), "add keep.bin")
+	mustOK(t, runGVC(t, repo, nil, "push"), "push keep.bin")
+	gitRun("add", "keep.bin.gvc", ".gitignore", ".gvc/config")
+	gitRun("commit", "-m", "initial")
+
+	// Branch side keeps branch.bin (does not reference drop.bin).
+	gitRun("checkout", "-b", "side")
+	writeFile(t, filepath.Join(repo, "branch.bin"), []byte("only-on-side-branch"))
+	mustOK(t, runGVC(t, repo, nil, "add", "branch.bin"), "add branch.bin")
+	mustOK(t, runGVC(t, repo, nil, "push"), "push branch.bin")
+	gitRun("add", "branch.bin.gvc", ".gitignore")
+	gitRun("commit", "-m", "side")
+
+	// Back to main: add & push drop.bin, commit, then remove drop.bin with --outs.
+	gitRun("checkout", "main")
+	writeFile(t, filepath.Join(repo, "drop.bin"), []byte("drop-later"))
+	mustOK(t, runGVC(t, repo, nil, "add", "drop.bin"), "add drop.bin")
+	mustOK(t, runGVC(t, repo, nil, "push"), "push drop.bin")
+	gitRun("add", "drop.bin.gvc", ".gitignore")
+	gitRun("commit", "-m", "add drop.bin")
+
+	rmRes := mustOK(t, runGVC(t, repo, nil, "rm", "--outs", "drop.bin.gvc"), "rm --outs")
+	mustContain(t, rmRes.stdout, "removed 1 pointer(s) and 1 output(s)", "rm output")
+	if _, err := os.Stat(filepath.Join(repo, "drop.bin.gvc")); !os.IsNotExist(err) {
+		t.Fatal("drop.bin.gvc should be deleted")
+	}
+	if _, err := os.Stat(filepath.Join(repo, "drop.bin")); !os.IsNotExist(err) {
+		t.Fatal("drop.bin should be deleted with --outs")
+	}
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "drop drop.bin")
+
+	// Safety guards for cloud GC.
+	mustFail(t, runGVC(t, repo, nil, "gc", "--cloud"), "cloud gc without scope", "explicit scope")
+	mustFail(t, runGVC(t, repo, nil, "gc", "--cloud", "--workspace"), "cloud gc without force", "--force")
+	mustFail(t, runGVC(t, repo, nil, "gc", "--cloud", "--workspace", "--force", "keep.bin.gvc"), "cloud gc with target", "specific target")
+
+	// Dry-run cloud GC with --workspace --all-branches: drop.bin is unreferenced, branch.bin & keep.bin are kept.
+	dry := mustOK(t, runGVC(t, repo, nil, "gc", "--cloud", "--workspace", "--all-branches", "--dry"), "cloud gc dry")
+	mustContain(t, dry.stdout, "gc (cloud): would remove 1 object(s)", "cloud gc dry output")
+	mustContain(t, dry.stdout, md5Bytes([]byte("drop-later")), "cloud gc dry lists drop.bin hash")
+
+	// Real cloud GC with --force deletes drop.bin from remote while preserving side branch.
+	real := mustOK(t, runGVC(t, repo, nil, "gc", "--cloud", "--workspace", "--all-branches", "--force"), "cloud gc force")
+	mustContain(t, real.stdout, "gc (cloud): removed 1 object(s)", "cloud gc force output")
+	mustContain(t, real.stdout, "2 kept", "cloud gc kept count")
+
+	dropHash := md5Bytes([]byte("drop-later"))
+	branchHash := md5Bytes([]byte("only-on-side-branch"))
+	if _, err := os.Stat(filepath.Join(remoteDir, "files", "md5", dropHash[:2], dropHash[2:])); !os.IsNotExist(err) {
+		t.Fatal("drop.bin object should have been deleted from remote")
+	}
+	if _, err := os.Stat(filepath.Join(remoteDir, "files", "md5", branchHash[:2], branchHash[2:])); err != nil {
+		t.Fatalf("branch.bin object should have been preserved on remote: %v", err)
+	}
+}

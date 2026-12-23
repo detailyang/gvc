@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -150,6 +152,50 @@ func (e *Engine) Add(targetPath string) (string, gvc.Out, error) {
 		return "", gvc.Out{}, err
 	}
 	return ptrPath, out, nil
+}
+
+// RemoveResult reports what Remove deleted.
+type RemoveResult struct {
+	PointersRemoved int
+	OutsRemoved     int
+}
+
+// Remove untracks the given .gvc pointer files, cleans up their adjacent
+// .gitignore entries, and optionally deletes the materialized workspace outputs
+// when removeOuts is true. Cached and remote objects are never touched.
+func (e *Engine) Remove(pointerPaths []string, removeOuts bool) (RemoveResult, error) {
+	var res RemoveResult
+	for _, pp := range pointerPaths {
+		pf, err := gvc.ReadPointer(pp)
+		if err != nil {
+			return res, err
+		}
+		ptrDir := filepath.Dir(pp)
+		for _, out := range pf.Outs {
+			outPath, err := safeSubpath(ptrDir, out.Path)
+			if err != nil {
+				return res, fmt.Errorf("%s: %w", pp, err)
+			}
+			if err := gvc.RemoveGitignore(ptrDir, out.Path); err != nil {
+				return res, fmt.Errorf("%s: update .gitignore: %w", pp, err)
+			}
+			if removeOuts {
+				if _, err := os.Lstat(outPath); err == nil {
+					if err := os.RemoveAll(outPath); err != nil {
+						return res, fmt.Errorf("%s: remove output %s: %w", pp, outPath, err)
+					}
+					res.OutsRemoved++
+				} else if !errors.Is(err, os.ErrNotExist) {
+					return res, err
+				}
+			}
+		}
+		if err := os.Remove(pp); err != nil {
+			return res, fmt.Errorf("remove pointer %s: %w", pp, err)
+		}
+		res.PointersRemoved++
+	}
+	return res, nil
 }
 
 // ResolveTargets resolves CLI target arguments into concrete .gvc pointer file paths.
@@ -562,51 +608,147 @@ func (e *Engine) FSCK(ctx context.Context, pointerPaths []string, cloud bool) (F
 	return res, err
 }
 
-// GCResult reports what garbage collection removed (or would remove).
-type GCResult struct {
-	Removed     int
-	FreedBytes  int64
-	Keep        int
-	RemovedList []string
+// GCOptions controls which references are preserved and whether remote objects
+// are garbage-collected in addition to the local cache.
+type GCOptions struct {
+	DryRun        bool
+	Cloud         bool
+	Workspace     bool
+	AllBranches   bool
+	AllTags       bool
+	AllCommits    bool
+	ExplicitScope bool // true when targets were explicitly narrowed by caller
 }
 
-// GC removes cache objects not referenced by the selected .gvc pointers
-// (both canonical and legacy cache layouts). With dryRun=true it only
-// reports. It refuses to run if a directory manifest needed to enumerate
-// referenced objects is missing from the cache.
+// GCResult reports what garbage collection removed (or would remove).
+type GCResult struct {
+	Removed          int
+	FreedBytes       int64
+	Keep             int
+	RemovedList      []string
+	CloudRemoved     int
+	CloudFreedBytes  int64
+	CloudKeep        int
+	CloudRemovedList []string
+}
+
+// GC removes local cache objects not referenced by the selected .gvc pointers
+// (both canonical and legacy cache layouts). With dryRun=true it only reports.
+// It refuses to run if a directory manifest needed to enumerate referenced
+// objects is missing from the cache.
 func (e *Engine) GC(ctx context.Context, pointerPaths []string, dryRun bool) (GCResult, error) {
+	return e.GCWithOptions(ctx, pointerPaths, GCOptions{
+		DryRun:        dryRun,
+		Workspace:     true,
+		ExplicitScope: true,
+	})
+}
+
+// GCWithOptions garbage-collects unreferenced objects from the local cache and,
+// when opts.Cloud is true, from the configured remote backend.
+func (e *Engine) GCWithOptions(ctx context.Context, pointerPaths []string, opts GCOptions) (GCResult, error) {
 	var res GCResult
-	for _, pp := range pointerPaths {
-		pf, err := gvc.ReadPointer(pp)
+	if opts.Cloud && e.Remote == nil {
+		return res, fmt.Errorf("no remote configured for cloud gc")
+	}
+
+	var sources []gitPointer
+	if opts.Workspace {
+		allPtrs := append([]string(nil), pointerPaths...)
+		// When sharing a cache outside RepoRoot across Git worktrees and no
+		// explicit target subset was requested, also preserve sibling worktrees.
+		if !opts.ExplicitScope && e.RepoRoot != "" && e.isSharedCacheOutsideRepo() {
+			seenPtr := make(map[string]bool, len(allPtrs))
+			for _, p := range allPtrs {
+				seenPtr[filepath.Clean(p)] = true
+			}
+			repoClean := canonicalPath(e.RepoRoot)
+			for _, wt := range gitWorktreeRoots(ctx, e.RepoRoot) {
+				if canonicalPath(wt) == repoClean {
+					continue
+				}
+				wtPtrs, err := gvc.DiscoverPointers(wt)
+				if err != nil {
+					continue
+				}
+				for _, p := range wtPtrs {
+					cp := filepath.Clean(p)
+					if !seenPtr[cp] {
+						seenPtr[cp] = true
+						allPtrs = append(allPtrs, cp)
+					}
+				}
+			}
+		}
+		for _, pp := range allPtrs {
+			pf, err := gvc.ReadPointer(pp)
+			if err != nil {
+				return res, err
+			}
+			sources = append(sources, gitPointer{Source: pp, Pointer: pf})
+		}
+	}
+
+	if opts.AllBranches || opts.AllTags || opts.AllCommits {
+		if e.RepoRoot == "" {
+			return res, fmt.Errorf("cannot scan git history without a repository root")
+		}
+		gitPtrs, err := collectGitPointers(ctx, e.RepoRoot, opts)
 		if err != nil {
 			return res, err
 		}
-		for _, out := range pf.Outs {
-			if !out.CacheEnabled() || out.MD5 == "" || !out.IsDir() {
+		sources = append(sources, gitPtrs...)
+	}
+
+	keepSet := make(map[string]bool)
+	manifestMembers := make(map[string][]string)
+
+	for _, src := range sources {
+		for _, out := range src.Pointer.Outs {
+			if !out.CacheEnabled() || out.MD5 == "" {
 				continue
 			}
-			if _, ok, err := e.outputHashes(out); err != nil {
-				return res, err
-			} else if !ok {
-				return res, fmt.Errorf("cannot gc: dir manifest %s for %s is missing from local cache (run `gvc pull` or `gvc fetch` first)", out.MD5, pp)
+			if !out.IsDir() {
+				keepSet[out.MD5] = true
+				continue
+			}
+			if members, cached := manifestMembers[out.MD5]; cached {
+				keepSet[out.MD5] = true
+				for _, h := range members {
+					keepSet[h] = true
+				}
+				continue
+			}
+			hashes, ok, err := e.outputHashes(out)
+			if err != nil {
+				return res, fmt.Errorf("%s: %w", src.Source, err)
+			}
+			if !ok && opts.Cloud && e.Remote != nil {
+				// For historical pointers whose .dir manifest is not in local
+				// cache, read the manifest from the remote to preserve members.
+				hashes, ok, err = e.remoteDirManifestHashes(ctx, out.MD5)
+				if err != nil {
+					return res, fmt.Errorf("cannot gc: read remote dir manifest %s for %s: %w", out.MD5, src.Source, err)
+				}
+			}
+			if !ok {
+				return res, fmt.Errorf("cannot gc: dir manifest %s for %s is missing from local cache (run `gvc pull` or `gvc fetch` first)", out.MD5, src.Source)
+			}
+			manifestMembers[out.MD5] = hashes
+			keepSet[out.MD5] = true
+			for _, h := range hashes {
+				keepSet[h] = true
 			}
 		}
 	}
-	refs, err := e.referencedHashes(pointerPaths)
-	if err != nil {
-		return res, err
-	}
-	keepSet := make(map[string]bool, len(refs))
-	for _, h := range refs {
-		keepSet[h] = true
-	}
 
-	err = e.Cache.Walk(func(obj cache.Object) error {
+	// 1. Local cache GC.
+	err := e.Cache.Walk(func(obj cache.Object) error {
 		if keepSet[obj.Hash] {
 			res.Keep++
 			return nil
 		}
-		if dryRun {
+		if opts.DryRun {
 			res.Removed++
 			res.FreedBytes += obj.Size
 			res.RemovedList = append(res.RemovedList, obj.Hash)
@@ -627,7 +769,112 @@ func (e *Engine) GC(ctx context.Context, pointerPaths []string, dryRun bool) (GC
 		return res, err
 	}
 	sort.Strings(res.RemovedList)
+
+	// 2. Optional remote/cloud GC.
+	if opts.Cloud {
+		var toRemove []remote.Object
+		err := e.Remote.WalkObjects(ctx, func(obj remote.Object) error {
+			if keepSet[obj.Hash] {
+				res.CloudKeep++
+				return nil
+			}
+			toRemove = append(toRemove, obj)
+			return nil
+		})
+		if err != nil {
+			return res, fmt.Errorf("walk remote objects: %w", err)
+		}
+		sort.Slice(toRemove, func(i, j int) bool {
+			return toRemove[i].Hash < toRemove[j].Hash
+		})
+		if opts.DryRun {
+			for _, obj := range toRemove {
+				res.CloudRemoved++
+				res.CloudFreedBytes += obj.Size
+				res.CloudRemovedList = append(res.CloudRemovedList, obj.Hash)
+			}
+		} else if len(toRemove) > 0 {
+			sizeByHash := make(map[string]int64, len(toRemove))
+			hashes := make([]string, len(toRemove))
+			for i, obj := range toRemove {
+				hashes[i] = obj.Hash
+				sizeByHash[obj.Hash] = obj.Size
+			}
+			var mu sync.Mutex
+			err := runPool(ctx, e.jobs(), hashes, func(ctx context.Context, h string) error {
+				if err := e.Remote.Delete(ctx, h); err != nil {
+					return fmt.Errorf("delete remote %s: %w", h, err)
+				}
+				mu.Lock()
+				res.CloudRemoved++
+				res.CloudFreedBytes += sizeByHash[h]
+				res.CloudRemovedList = append(res.CloudRemovedList, h)
+				mu.Unlock()
+				return nil
+			})
+			if err != nil {
+				sort.Strings(res.CloudRemovedList)
+				return res, err
+			}
+			sort.Strings(res.CloudRemovedList)
+		}
+	}
+
 	return res, nil
+}
+
+func (e *Engine) isSharedCacheOutsideRepo() bool {
+	if e.Cache == nil || e.Cache.Root == "" || e.RepoRoot == "" {
+		return false
+	}
+	root := canonicalPath(e.RepoRoot)
+	cacheRoot := canonicalPath(e.Cache.Root)
+	rel, err := filepath.Rel(root, cacheRoot)
+	if err != nil {
+		return true
+	}
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (e *Engine) remoteDirManifestHashes(ctx context.Context, dirHash string) ([]string, bool, error) {
+	ok, err := e.Remote.Exists(ctx, dirHash)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	rc, err := e.Remote.Get(ctx, dirHash)
+	if err != nil {
+		return nil, false, err
+	}
+	data, readErr := io.ReadAll(rc)
+	_ = rc.Close()
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	sum := md5.Sum(data)
+	want := strings.TrimSuffix(dirHash, ".dir")
+	if got := hex.EncodeToString(sum[:]); got != want {
+		return nil, false, fmt.Errorf("remote manifest %s is corrupt (md5 %s)", dirHash, got)
+	}
+	entries, err := gvc.ParseDirManifest(data)
+	if err != nil {
+		return nil, false, fmt.Errorf("parse dir manifest %s: %w", dirHash, err)
+	}
+	seen := make(map[string]bool, len(entries)+1)
+	hashes := make([]string, 0, len(entries)+1)
+	for _, entry := range entries {
+		if entry.MD5 == "" || seen[entry.MD5] {
+			continue
+		}
+		seen[entry.MD5] = true
+		hashes = append(hashes, entry.MD5)
+	}
+	if !seen[dirHash] {
+		hashes = append(hashes, dirHash)
+	}
+	return hashes, true, nil
 }
 
 // outputHashes returns every object hash an output depends on: the object

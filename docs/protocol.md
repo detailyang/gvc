@@ -67,7 +67,9 @@ path (resolved against the repository root), `~/` path, `file://<path>`,
   `[cache] type = hardlink` / `GVC_CACHE_TYPE=hardlink` and share the cache inode.
 - `status` expands `.dir` manifests and reports missing member counts
   (`missing=`, `missing_remote=`); `fsck` recomputes full MD5s for every
-  referenced object; `gc` removes unreferenced cache objects.
+  referenced object; `gc` removes unreferenced cache objects and (with
+  `--cloud`, an explicit scope flag such as `--workspace`/`--all-branches`/`--all-tags`/`--all-commits`,
+  and `--force`) prunes unreferenced remote objects across Google Drive, S3/R2, and local remotes.
 - Pointer `path` values and `.dir` manifest `relpath` values are untrusted:
   `checkout` rejects absolute paths and any path that escapes the repository
   (`..`), and `add` refuses to add the repository root or paths outside it.
