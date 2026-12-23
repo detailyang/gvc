@@ -120,6 +120,13 @@ gvc pull
 
 Don't want to type a password? On an already-unlocked machine run `gvc auth export` to get a one-line copy-paste unlock command for the new machine.
 
+In headless cloud sandboxes without interactive stdin/TTY (where only a browser port-forward is available), run:
+
+```sh
+gvc auth unlock --server --listen 0.0.0.0:8787
+# Opens a one-time web unlock page; caches the key locally and exits after a valid unlock
+```
+
 **3. In CI (GitHub Actions / GitLab CI / Docker — one secret, zero prompts, zero temp files):**
 
 ```yaml
