@@ -620,6 +620,13 @@ type GCOptions struct {
 	ExplicitScope bool // true when targets were explicitly narrowed by caller
 }
 
+// MissingManifest is a preserved directory pointer whose .dir manifest could
+// not be read, so GC could not enumerate that directory's member objects.
+type MissingManifest struct {
+	Hash   string
+	Source string
+}
+
 // GCResult reports what garbage collection removed (or would remove).
 type GCResult struct {
 	Removed          int
@@ -630,6 +637,10 @@ type GCResult struct {
 	CloudFreedBytes  int64
 	CloudKeep        int
 	CloudRemovedList []string
+	// MissingManifests lists preserved directory pointers whose manifests were
+	// absent from the local cache and, for --cloud runs, confirmed absent on
+	// the remote. Member objects of those directories are not in the keep set.
+	MissingManifests []MissingManifest
 }
 
 // GC removes local cache objects not referenced by the selected .gvc pointers
@@ -646,6 +657,14 @@ func (e *Engine) GC(ctx context.Context, pointerPaths []string, dryRun bool) (GC
 
 // GCWithOptions garbage-collects unreferenced objects from the local cache and,
 // when opts.Cloud is true, from the configured remote backend.
+//
+// Directory manifests missing from the local cache are fetched from the remote
+// during --cloud runs. If a preserved manifest is absent both locally and on
+// the remote, cloud GC keeps the manifest hash, skips enumerating its members,
+// records every such pointer in GCResult.MissingManifests, and continues.
+// Local-only GC still refuses, listing every missing manifest, because it does
+// not consult the remote and cannot tell a recoverable cache miss from a lost
+// manifest.
 func (e *Engine) GCWithOptions(ctx context.Context, pointerPaths []string, opts GCOptions) (GCResult, error) {
 	var res GCResult
 	if opts.Cloud && e.Remote == nil {
@@ -702,6 +721,22 @@ func (e *Engine) GCWithOptions(ctx context.Context, pointerPaths []string, opts 
 
 	keepSet := make(map[string]bool)
 	manifestMembers := make(map[string][]string)
+	lostManifests := make(map[string]bool)
+	seenMissing := make(map[string]bool)
+	var missing []MissingManifest
+
+	recordMissing := func(hash, source string) {
+		// Keep the manifest hash itself so a surviving .dir object is never
+		// treated as unreferenced. Members cannot be enumerated.
+		keepSet[hash] = true
+		lostManifests[hash] = true
+		key := source + "\x00" + hash
+		if seenMissing[key] {
+			return
+		}
+		seenMissing[key] = true
+		missing = append(missing, MissingManifest{Hash: hash, Source: source})
+	}
 
 	for _, src := range sources {
 		for _, out := range src.Pointer.Outs {
@@ -710,6 +745,10 @@ func (e *Engine) GCWithOptions(ctx context.Context, pointerPaths []string, opts 
 			}
 			if !out.IsDir() {
 				keepSet[out.MD5] = true
+				continue
+			}
+			if lostManifests[out.MD5] {
+				recordMissing(out.MD5, src.Source)
 				continue
 			}
 			if members, cached := manifestMembers[out.MD5]; cached {
@@ -724,15 +763,16 @@ func (e *Engine) GCWithOptions(ctx context.Context, pointerPaths []string, opts 
 				return res, fmt.Errorf("%s: %w", src.Source, err)
 			}
 			if !ok && opts.Cloud && e.Remote != nil {
-				// For historical pointers whose .dir manifest is not in local
-				// cache, read the manifest from the remote to preserve members.
+				// For pointers whose .dir manifest is not in local cache,
+				// read the manifest from the remote to preserve members.
 				hashes, ok, err = e.remoteDirManifestHashes(ctx, out.MD5)
 				if err != nil {
 					return res, fmt.Errorf("cannot gc: read remote dir manifest %s for %s: %w", out.MD5, src.Source, err)
 				}
 			}
 			if !ok {
-				return res, fmt.Errorf("cannot gc: dir manifest %s for %s is missing from local cache (run `gvc pull` or `gvc fetch` first)", out.MD5, src.Source)
+				recordMissing(out.MD5, src.Source)
+				continue
 			}
 			manifestMembers[out.MD5] = hashes
 			keepSet[out.MD5] = true
@@ -740,6 +780,24 @@ func (e *Engine) GCWithOptions(ctx context.Context, pointerPaths []string, opts 
 				keepSet[h] = true
 			}
 		}
+	}
+
+	if len(missing) > 0 {
+		sort.Slice(missing, func(i, j int) bool {
+			if missing[i].Source != missing[j].Source {
+				return missing[i].Source < missing[j].Source
+			}
+			return missing[i].Hash < missing[j].Hash
+		})
+		res.MissingManifests = missing
+		if !opts.Cloud {
+			// Local-only GC does not consult the remote, so a missing cache
+			// manifest may still be recoverable. Refuse rather than delete
+			// members that a later fetch could still prove are referenced.
+			return res, missingManifestsError(missing)
+		}
+		// Cloud GC confirmed each missing manifest is also absent on the
+		// remote. Continue with an incomplete keep set; callers must warn.
 	}
 
 	// 1. Local cache GC.
@@ -821,6 +879,16 @@ func (e *Engine) GCWithOptions(ctx context.Context, pointerPaths []string, opts 
 	}
 
 	return res, nil
+}
+
+func missingManifestsError(missing []MissingManifest) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "cannot gc: %d dir manifest(s) missing from local cache (run `gvc pull` or `gvc fetch` first)", len(missing))
+	for _, m := range missing {
+		fmt.Fprintf(&b, "\n  %s for %s", m.Hash, m.Source)
+	}
+	b.WriteString("\nlocal-only gc does not consult the remote; if a manifest is also absent there, preview with `gvc gc --cloud --dry` and an explicit scope such as --workspace")
+	return errors.New(b.String())
 }
 
 func (e *Engine) isSharedCacheOutsideRepo() bool {

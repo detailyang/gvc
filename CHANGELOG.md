@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Cloud GC (`gvc gc --cloud`) no longer aborts when a preserved `.dir` manifest is missing from both the local cache and the remote. It warns for every such pointer, keeps the manifest hash, skips enumerating members that can no longer be read, and continues so remaining referenced objects stay protected. Member objects of a lost manifest become deletion candidates and are listed by `--dry`. Local-only `gvc gc` still refuses when a preserved manifest is missing from the cache, and now reports every missing manifest instead of stopping at the first.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
