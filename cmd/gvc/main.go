@@ -1311,6 +1311,7 @@ func cmdGC(gf globalFlags, args []string) error {
 	if err != nil {
 		return err
 	}
+	eng.Warn = os.Stderr
 	if *cloud {
 		if err := attachRemote(ctx, eng, cfg, gf); err != nil {
 			return err
@@ -1337,12 +1338,6 @@ func cmdGC(gf globalFlags, args []string) error {
 	res, err := eng.GCWithOptions(ctx, ptrs, opts)
 	if err != nil {
 		return err
-	}
-	for _, m := range res.MissingManifests {
-		fmt.Fprintf(os.Stderr, "gvc: warning: dir manifest %s for %s is missing from local cache and remote; member objects of this directory cannot be preserved and may be deleted as unreferenced\n", m.Hash, m.Source)
-	}
-	if n := len(res.MissingManifests); n > 0 {
-		fmt.Fprintf(os.Stderr, "gvc: warning: %d preserved directory manifest(s) unreadable; review the deletion list before removing objects\n", n)
 	}
 	verb := "removed"
 	if *dry {

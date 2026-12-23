@@ -380,23 +380,46 @@ func (g *GDrive) findObjectFileID(ctx context.Context, hash string) (string, err
 	if err != nil {
 		return "", err
 	}
+	// Lookup errors must propagate. Treating them as "not found" would make
+	// Exists report absence after a transient Drive/API failure, and cloud GC
+	// would then drop live members from the keep set.
+	//
 	// 1. Canonical layout: <base>/files/md5/<2>/<30>
-	if md5Root, err := g.resolveMD5Root(ctx, false); err == nil && md5Root != "" {
-		if shardID, err := g.lookupOrCreateFolder(ctx, md5Root, prefix, false); err == nil && shardID != "" {
-			if id, err := g.findChild(ctx, shardID, name, false); err != nil {
+	md5Root, err := g.resolveMD5Root(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	if md5Root != "" {
+		shardID, err := g.lookupOrCreateFolder(ctx, md5Root, prefix, false)
+		if err != nil {
+			return "", err
+		}
+		if shardID != "" {
+			id, err := g.findChild(ctx, shardID, name, false)
+			if err != nil {
 				return "", err
-			} else if id != "" {
+			}
+			if id != "" {
 				return id, nil
 			}
 		}
 	}
 	// 2. Legacy flat layout fallback: <base>/<2>/<30>
-	if base, err := g.resolveBaseFolder(ctx, false); err == nil && base != "" {
-		if shardID, err := g.lookupOrCreateFolder(ctx, base, prefix, false); err == nil && shardID != "" {
-			return g.findChild(ctx, shardID, name, false)
-		}
+	base, err := g.resolveBaseFolder(ctx, false)
+	if err != nil {
+		return "", err
 	}
-	return "", nil
+	if base == "" {
+		return "", nil
+	}
+	shardID, err := g.lookupOrCreateFolder(ctx, base, prefix, false)
+	if err != nil {
+		return "", err
+	}
+	if shardID == "" {
+		return "", nil
+	}
+	return g.findChild(ctx, shardID, name, false)
 }
 
 func (g *GDrive) Exists(ctx context.Context, hash string) (bool, error) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1000,4 +1001,118 @@ func containsHash(list []string, hash string) bool {
 		}
 	}
 	return false
+}
+
+type existsErrRemote struct {
+	*memRemote
+	failHash string
+}
+
+func (r *existsErrRemote) Exists(ctx context.Context, hash string) (bool, error) {
+	if hash == r.failHash {
+		return false, errors.New("drive lookup failed")
+	}
+	return r.memRemote.Exists(ctx, hash)
+}
+
+type walkErrRemote struct {
+	*memRemote
+}
+
+func (r *walkErrRemote) WalkObjects(context.Context, func(remote.Object) error) error {
+	return errors.New("walk remote failed")
+}
+
+func TestGCCloudAbortsOnRemoteManifestLookupError(t *testing.T) {
+	repo, eng, rem := newTestEngine(t)
+	ctx := context.Background()
+
+	dataDir := filepath.Join(repo, "data")
+	writeFile(t, filepath.Join(dataDir, "keep.bin"), "live-member")
+	ptr, out, err := eng.Add(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{ptr}); err != nil {
+		t.Fatal(err)
+	}
+	member := readManifest(t, eng, out.MD5)[0].MD5
+	if _, _, err := eng.Cache.Remove(out.MD5); err != nil {
+		t.Fatal(err)
+	}
+
+	eng.Remote = &existsErrRemote{memRemote: rem, failHash: out.MD5}
+	res, err := eng.GCWithOptions(ctx, []string{ptr}, GCOptions{
+		Cloud:     true,
+		Workspace: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "drive lookup failed") {
+		t.Fatalf("cloud GC lookup error = %v, want drive lookup failed", err)
+	}
+	if len(res.MissingManifests) != 0 {
+		t.Fatalf("lookup error treated as lost manifest: %+v", res.MissingManifests)
+	}
+	if ok, _ := rem.Exists(ctx, member); !ok {
+		t.Fatal("cloud GC deleted a live member after a remote lookup error")
+	}
+	if ok, _ := rem.Exists(ctx, out.MD5); !ok {
+		t.Fatal("cloud GC deleted a live manifest after a remote lookup error")
+	}
+}
+
+func TestGCCloudWarnsBeforeErrorAfterLostManifest(t *testing.T) {
+	repo, eng, rem := newTestEngine(t)
+	ctx := context.Background()
+
+	keepDir := filepath.Join(repo, "keep")
+	lostDir := filepath.Join(repo, "lost")
+	writeFile(t, filepath.Join(keepDir, "keep.bin"), "still-referenced")
+	writeFile(t, filepath.Join(lostDir, "lost.bin"), "lost-member")
+	ptrKeep, outKeep, err := eng.Add(keepDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptrLost, outLost, err := eng.Add(lostDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{ptrKeep, ptrLost}); err != nil {
+		t.Fatal(err)
+	}
+	keepMember := readManifest(t, eng, outKeep.MD5)[0].MD5
+	lostMember := readManifest(t, eng, outLost.MD5)[0].MD5
+
+	if _, _, err := eng.Cache.Remove(outLost.MD5); err != nil {
+		t.Fatal(err)
+	}
+	rem.mu.Lock()
+	delete(rem.objs, outLost.MD5)
+	rem.mu.Unlock()
+
+	var warn bytes.Buffer
+	eng.Warn = &warn
+	eng.Remote = &walkErrRemote{memRemote: rem}
+	res, err := eng.GCWithOptions(ctx, []string{ptrKeep, ptrLost}, GCOptions{
+		Cloud:     true,
+		Workspace: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "walk remote failed") {
+		t.Fatalf("cloud GC walk error = %v, want walk remote failed", err)
+	}
+	if len(res.MissingManifests) != 1 || res.MissingManifests[0].Hash != outLost.MD5 {
+		t.Fatalf("MissingManifests = %+v, want %s", res.MissingManifests, outLost.MD5)
+	}
+	got := warn.String()
+	if !strings.Contains(got, outLost.MD5) || !strings.Contains(got, ptrLost) {
+		t.Fatalf("warnings %q, want lost manifest %s for %s", got, outLost.MD5, ptrLost)
+	}
+	if !strings.Contains(got, "may be deleted as unreferenced") {
+		t.Fatalf("warnings %q, want member-risk explanation", got)
+	}
+	if ok, _ := rem.Exists(ctx, lostMember); !ok {
+		t.Fatal("walk failure should not delete the lost member")
+	}
+	if ok, _ := rem.Exists(ctx, keepMember); !ok {
+		t.Fatal("walk failure should not delete the kept member")
+	}
 }
