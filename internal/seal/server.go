@@ -20,11 +20,14 @@ import (
 // UnlockServerOptions configures the temporary browser-based unlock server
 // used by `gvc auth unlock --server` in environments without interactive stdin.
 type UnlockServerOptions struct {
-	ListenAddr string
-	Timeout    time.Duration
-	RepoLabel  string
-	Out        io.Writer
+	ListenAddr  string
+	Timeout     time.Duration
+	MaxAttempts int
+	RepoLabel   string
+	Out         io.Writer
 }
+
+const defaultMaxUnlockAttempts = 10
 
 // PromptSecretViaServer starts a temporary HTTP server that serves a minimal
 // password/key form, validates submitted secrets against env, and returns the
@@ -44,6 +47,10 @@ func PromptSecretViaServer(ctx context.Context, env *Envelope, opts UnlockServer
 	repoLabel := strings.TrimSpace(opts.RepoLabel)
 	if repoLabel == "" {
 		repoLabel = DefaultRelPath
+	}
+	maxAttempts := opts.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultMaxUnlockAttempts
 	}
 
 	csrfBytes := make([]byte, 16)
@@ -65,6 +72,7 @@ func PromptSecretViaServer(ctx context.Context, env *Envelope, opts UnlockServer
 		doneOnce sync.Once
 		unlockMu sync.Mutex
 		unlocked bool
+		attempts int
 		secretCh = make(chan string, 1)
 		errCh    = make(chan error, 1)
 	)
@@ -128,7 +136,20 @@ func PromptSecretViaServer(ctx context.Context, env *Envelope, opts UnlockServer
 			}
 			_, _, unsealErr := UnsealWithKey(env, secret)
 			if unsealErr != nil {
+				attempts++
+				remaining := maxAttempts - attempts
 				unlockMu.Unlock()
+				if remaining <= 0 {
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, renderUnlockFormPage(repoLabel, csrfToken, "Too many failed attempts. Restart `gvc auth unlock --server` to try again."))
+					if fl, ok := w.(http.Flusher); ok {
+						fl.Flush()
+					}
+					doneOnce.Do(func() {
+						errCh <- fmt.Errorf("unlock server aborted after %d failed attempts", maxAttempts)
+					})
+					return
+				}
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = io.WriteString(w, renderUnlockFormPage(repoLabel, csrfToken, "Invalid password or key. Please try again."))
 				return
@@ -241,7 +262,7 @@ func renderUnlockFormPage(repoLabel, csrfToken, errMsg string) string {
     <h1>Unlock gvc credentials</h1>
     <p>Enter the repository password or <code>gvc-key-...</code> for <strong>` + escRepo + `</strong>.</p>
     ` + errBlock + `
-    <form method="POST" action="/">
+    <form method="POST">
       <input type="hidden" name="csrf" value="` + escCSRF + `">
       <label for="secret">Password or Master Key</label>
       <input id="secret" name="secret" type="password" autocomplete="off" autofocus required placeholder="Password or gvc-key-...">
