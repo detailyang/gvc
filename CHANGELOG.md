@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Google Drive object lookup now returns folder/API errors instead of treating them as absence, so cloud GC aborts rather than dropping live members from the keep set after a transient Drive failure.
 - Cloud GC prints lost-manifest warnings before deleting objects, including when a later cache or remote operation fails.
+- First `gvc push` to a Google Drive remote whose optional subpath does not exist yet treats that confirmed missing path as object absence, so `Put` can create the subpath. Actual Drive/API lookup failures still abort.
 
 ## [0.3.0] - 2026-12-23
 

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -783,6 +784,171 @@ func TestGDriveExistsDistinguishesAbsenceFromLookupError(t *testing.T) {
 	ok, err = gd.Exists(ctx, hash)
 	if err == nil {
 		t.Fatalf("Exists during Drive lookup failure = ok=%v err=nil, want error", ok)
+	}
+	if ok {
+		t.Fatal("Exists reported present after lookup failure")
+	}
+}
+
+func TestGDriveMissingSubpathExistsThenFirstPut(t *testing.T) {
+	type node struct {
+		id, parent, name, mime string
+		data                   []byte
+	}
+	var mu sync.Mutex
+	failList := false
+	nodes := map[string]*node{
+		"root-folder": {id: "root-folder", name: "root", mime: gdriveFolderMIME},
+	}
+	seq := 0
+	nextID := func() string {
+		seq++
+		return fmt.Sprintf("id-%d", seq)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok-subpath",
+				"expires_in":   3600,
+			})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok-subpath" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		if strings.HasPrefix(r.URL.Path, "/upload/files") && r.Method == http.MethodPost {
+			mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mediaType != "multipart/related" {
+				http.Error(w, "expected multipart/related", http.StatusBadRequest)
+				return
+			}
+			mr := multipart.NewReader(r.Body, params["boundary"])
+			p1, _ := mr.NextPart()
+			metaBytes, _ := io.ReadAll(p1)
+			var meta struct {
+				Name    string   `json:"name"`
+				Parents []string `json:"parents"`
+			}
+			_ = json.Unmarshal(metaBytes, &meta)
+			p2, _ := mr.NextPart()
+			data, _ := io.ReadAll(p2)
+			mu.Lock()
+			id := nextID()
+			nodes[id] = &node{id: id, parent: meta.Parents[0], name: meta.Name, mime: "application/octet-stream", data: data}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+			return
+		}
+
+		if r.URL.Path == "/api/files" && r.Method == http.MethodPost {
+			var meta struct {
+				Name     string   `json:"name"`
+				MimeType string   `json:"mimeType"`
+				Parents  []string `json:"parents"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&meta)
+			mu.Lock()
+			id := nextID()
+			nodes[id] = &node{id: id, parent: meta.Parents[0], name: meta.Name, mime: meta.MimeType}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+			return
+		}
+
+		if r.URL.Path == "/api/files" && r.Method == http.MethodGet {
+			mu.Lock()
+			fail := failList
+			mu.Unlock()
+			if fail {
+				http.Error(w, "backend unavailable", http.StatusInternalServerError)
+				return
+			}
+			q := r.URL.Query().Get("q")
+			mu.Lock()
+			var matches []map[string]string
+			for _, n := range nodes {
+				if !strings.Contains(q, "'"+n.parent+"' in parents") {
+					continue
+				}
+				if strings.Contains(q, "name = '") && !strings.Contains(q, "name = '"+n.name+"'") {
+					continue
+				}
+				if strings.Contains(q, "mimeType = '"+gdriveFolderMIME+"'") && n.mime != gdriveFolderMIME {
+					continue
+				}
+				if strings.Contains(q, "mimeType != '"+gdriveFolderMIME+"'") && n.mime == gdriveFolderMIME {
+					continue
+				}
+				matches = append(matches, map[string]string{"id": n.id, "name": n.name})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": matches})
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	gd, err := NewGDrive("gdrive://root-folder/new/subpath", &auth.GDriveCredentials{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RefreshToken: "rtok",
+		Source:       "test",
+	}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gd.apiBase = srv.URL + "/api"
+	gd.uploadBase = srv.URL + "/upload"
+	gd.tokenURL = srv.URL + "/token"
+	gd.retryBase = time.Millisecond
+
+	ctx := context.Background()
+	payload := []byte("first-push-bytes")
+	sum := md5.Sum(payload)
+	hash := hex.EncodeToString(sum[:])
+
+	ok, err := gd.Exists(ctx, hash)
+	if err != nil || ok {
+		t.Fatalf("Exists on missing subpath = ok=%v err=%v, want false, nil", ok, err)
+	}
+
+	src := filepath.Join(t.TempDir(), "asset.bin")
+	if err := os.WriteFile(src, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := gd.Put(ctx, hash, src); err != nil {
+		t.Fatalf("first Put after missing subpath: %v", err)
+	}
+	ok, err = gd.Exists(ctx, hash)
+	if err != nil || !ok {
+		t.Fatalf("Exists after first Put = ok=%v err=%v, want true, nil", ok, err)
+	}
+
+	mu.Lock()
+	created := map[string]bool{}
+	for _, n := range nodes {
+		if n.mime == gdriveFolderMIME {
+			created[n.name] = true
+		}
+	}
+	mu.Unlock()
+	for _, name := range []string{"new", "subpath", "files", "md5"} {
+		if !created[name] {
+			t.Fatalf("first Put did not create folder %q", name)
+		}
+	}
+
+	mu.Lock()
+	failList = true
+	mu.Unlock()
+	ok, err = gd.Exists(ctx, hash)
+	if err == nil {
+		t.Fatalf("Exists during Drive lookup failure on subpath remote = ok=%v err=nil, want error", ok)
 	}
 	if ok {
 		t.Fatal("Exists reported present after lookup failure")

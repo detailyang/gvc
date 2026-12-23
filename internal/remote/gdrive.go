@@ -29,6 +29,12 @@ const (
 	gdriveChunkBytes        = 8 * 1024 * 1024 // 8 MiB (must be multiple of 256 KiB)
 )
 
+// errGDriveSubpathNotFound means a configured optional subpath was looked up
+// successfully and is not present yet. Reads treat that as object absence so
+// the first push can create the path. API/network failures are different and
+// must still propagate.
+var errGDriveSubpathNotFound = errors.New("gdrive subpath not found")
+
 // GDrive implements the Google Drive storage backend over Drive API v3:
 //
 //	gdrive://<root_folder_id>[/optional/subpath]
@@ -251,7 +257,7 @@ func (g *GDrive) resolveBaseFolder(ctx context.Context, create bool) (string, er
 			return "", err
 		}
 		if id == "" {
-			return "", fmt.Errorf("gdrive subpath %q not found under %s", seg, cur)
+			return "", fmt.Errorf("%w: %q under %s", errGDriveSubpathNotFound, seg, cur)
 		}
 		cur = id
 	}
@@ -387,6 +393,12 @@ func (g *GDrive) findObjectFileID(ctx context.Context, hash string) (string, err
 	// 1. Canonical layout: <base>/files/md5/<2>/<30>
 	md5Root, err := g.resolveMD5Root(ctx, false)
 	if err != nil {
+		if errors.Is(err, errGDriveSubpathNotFound) {
+			// The optional remote subpath is confirmed missing, so the object
+			// cannot exist yet. Push uses Exists before Put, and Put creates
+			// the subpath.
+			return "", nil
+		}
 		return "", err
 	}
 	if md5Root != "" {
@@ -407,6 +419,9 @@ func (g *GDrive) findObjectFileID(ctx context.Context, hash string) (string, err
 	// 2. Legacy flat layout fallback: <base>/<2>/<30>
 	base, err := g.resolveBaseFolder(ctx, false)
 	if err != nil {
+		if errors.Is(err, errGDriveSubpathNotFound) {
+			return "", nil
+		}
 		return "", err
 	}
 	if base == "" {
