@@ -724,3 +724,280 @@ func TestGCCloudWithGitHistoryAndRemoteManifestFallback(t *testing.T) {
 		t.Fatal("feature object should have been deleted by workspace-only cloud gc")
 	}
 }
+
+func TestGCLocalReportsAllMissingManifests(t *testing.T) {
+	repo, eng, rem := newTestEngine(t)
+	ctx := context.Background()
+
+	dirA := filepath.Join(repo, "a")
+	dirB := filepath.Join(repo, "b")
+	writeFile(t, filepath.Join(dirA, "a.txt"), "alpha")
+	writeFile(t, filepath.Join(dirB, "b.txt"), "bravo")
+	ptrA, outA, err := eng.Add(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptrB, outB, err := eng.Add(dirB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{ptrA, ptrB}); err != nil {
+		t.Fatal(err)
+	}
+	memberA := readManifest(t, eng, outA.MD5)[0].MD5
+	memberB := readManifest(t, eng, outB.MD5)[0].MD5
+
+	if _, _, err := eng.Cache.Remove(outA.MD5); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Cache.Remove(outB.MD5); err != nil {
+		t.Fatal(err)
+	}
+
+	orphan, _, err := eng.Cache.PutReader(strings.NewReader("local-orphan"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := eng.GC(ctx, []string{ptrA, ptrB}, true)
+	if err == nil || !strings.Contains(err.Error(), "cannot gc") {
+		t.Fatalf("local GC with missing manifests = %v, want cannot gc error", err)
+	}
+	if !strings.Contains(err.Error(), outA.MD5) || !strings.Contains(err.Error(), outB.MD5) {
+		t.Fatalf("local GC error %q, want both missing manifests %s and %s", err, outA.MD5, outB.MD5)
+	}
+	if !strings.Contains(err.Error(), ptrA) || !strings.Contains(err.Error(), ptrB) {
+		t.Fatalf("local GC error %q, want both pointer paths", err)
+	}
+	if len(res.MissingManifests) != 2 {
+		t.Fatalf("MissingManifests = %+v, want 2 entries", res.MissingManifests)
+	}
+	if !eng.Cache.Has(orphan) || !eng.Cache.Has(memberA) || !eng.Cache.Has(memberB) {
+		t.Fatal("local GC must not delete anything when manifests are missing from cache")
+	}
+	if ok, _ := rem.Exists(ctx, memberA); !ok {
+		t.Fatal("local GC must not touch remote objects")
+	}
+
+	// Manifest present on the remote is still not enough for local-only GC:
+	// the remote is not consulted, so fetch remains required.
+	if ok, _ := rem.Exists(ctx, outA.MD5); !ok {
+		t.Fatal("setup: manifest A should still be on the remote")
+	}
+}
+
+func TestGCCloudPreservesMembersWhenManifestMissingLocally(t *testing.T) {
+	repo, eng, rem := newTestEngine(t)
+	ctx := context.Background()
+
+	dataDir := filepath.Join(repo, "data")
+	writeFile(t, filepath.Join(dataDir, "keep.bin"), "keep-bytes")
+	ptr, out, err := eng.Add(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{ptr}); err != nil {
+		t.Fatal(err)
+	}
+	member := readManifest(t, eng, out.MD5)[0].MD5
+
+	orphanHash, _, err := eng.Cache.PutReader(strings.NewReader("cloud-orphan"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanPath, _, _ := eng.Cache.Lookup(orphanHash)
+	if err := rem.Put(ctx, orphanHash, orphanPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := eng.Cache.Remove(out.MD5); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Cache.Remove(member); err != nil {
+		t.Fatal(err)
+	}
+
+	dry, err := eng.GCWithOptions(ctx, []string{ptr}, GCOptions{
+		DryRun:    true,
+		Cloud:     true,
+		Workspace: true,
+	})
+	if err != nil {
+		t.Fatalf("cloud GC dry with remote manifest: %v", err)
+	}
+	if len(dry.MissingManifests) != 0 {
+		t.Fatalf("MissingManifests = %+v, want none when remote still has the manifest", dry.MissingManifests)
+	}
+	if dry.CloudRemoved != 1 || len(dry.CloudRemovedList) != 1 || dry.CloudRemovedList[0] != orphanHash {
+		t.Fatalf("cloud GC dry = %+v, want only orphan %s", dry, orphanHash)
+	}
+	if ok, _ := rem.Exists(ctx, member); !ok {
+		t.Fatal("dry-run must not delete remote member")
+	}
+	if ok, _ := rem.Exists(ctx, out.MD5); !ok {
+		t.Fatal("dry-run must not delete remote manifest")
+	}
+
+	real, err := eng.GCWithOptions(ctx, []string{ptr}, GCOptions{
+		Cloud:     true,
+		Workspace: true,
+	})
+	if err != nil {
+		t.Fatalf("cloud GC with remote manifest: %v", err)
+	}
+	if real.CloudRemoved != 1 || real.CloudRemovedList[0] != orphanHash {
+		t.Fatalf("cloud GC = %+v, want only orphan %s", real, orphanHash)
+	}
+	if ok, _ := rem.Exists(ctx, member); !ok {
+		t.Fatal("cloud GC deleted a member whose manifest was recovered from the remote")
+	}
+	if ok, _ := rem.Exists(ctx, out.MD5); !ok {
+		t.Fatal("cloud GC deleted a manifest that still exists on the remote")
+	}
+	if ok, _ := rem.Exists(ctx, orphanHash); ok {
+		t.Fatal("orphan survived cloud GC")
+	}
+}
+
+func TestGCCloudMissingManifestsLocalAndRemote(t *testing.T) {
+	repo, eng, rem := newTestEngine(t)
+	ctx := context.Background()
+
+	keepDir := filepath.Join(repo, "keep")
+	lostDir := filepath.Join(repo, "lost")
+	writeFile(t, filepath.Join(keepDir, "keep.bin"), "still-referenced")
+	writeFile(t, filepath.Join(lostDir, "lost.bin"), "lost-member")
+	ptrKeep, outKeep, err := eng.Add(keepDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptrLost, outLost, err := eng.Add(lostDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{ptrKeep, ptrLost}); err != nil {
+		t.Fatal(err)
+	}
+	keepMember := readManifest(t, eng, outKeep.MD5)[0].MD5
+	lostMember := readManifest(t, eng, outLost.MD5)[0].MD5
+
+	if _, _, err := eng.Cache.Remove(outLost.MD5); err != nil {
+		t.Fatal(err)
+	}
+	rem.mu.Lock()
+	delete(rem.objs, outLost.MD5)
+	rem.mu.Unlock()
+
+	dry, err := eng.GCWithOptions(ctx, []string{ptrKeep, ptrLost}, GCOptions{
+		DryRun:    true,
+		Cloud:     true,
+		Workspace: true,
+	})
+	if err != nil {
+		t.Fatalf("cloud GC dry with lost manifest: %v", err)
+	}
+	if len(dry.MissingManifests) != 1 || dry.MissingManifests[0].Hash != outLost.MD5 || dry.MissingManifests[0].Source != ptrLost {
+		t.Fatalf("MissingManifests = %+v, want %s for %s", dry.MissingManifests, outLost.MD5, ptrLost)
+	}
+	if !containsHash(dry.CloudRemovedList, lostMember) {
+		t.Fatalf("dry-run cloud removed %v, want lost member %s listed as a deletion candidate", dry.CloudRemovedList, lostMember)
+	}
+	if containsHash(dry.CloudRemovedList, keepMember) || containsHash(dry.CloudRemovedList, outKeep.MD5) {
+		t.Fatalf("dry-run cloud removed referenced objects: %v", dry.CloudRemovedList)
+	}
+	if ok, _ := rem.Exists(ctx, lostMember); !ok {
+		t.Fatal("dry-run must not delete the lost member from the remote")
+	}
+	if ok, _ := rem.Exists(ctx, keepMember); !ok {
+		t.Fatal("dry-run must not delete the kept member from the remote")
+	}
+
+	real, err := eng.GCWithOptions(ctx, []string{ptrKeep, ptrLost}, GCOptions{
+		Cloud:     true,
+		Workspace: true,
+	})
+	if err != nil {
+		t.Fatalf("cloud GC with lost manifest: %v", err)
+	}
+	if len(real.MissingManifests) != 1 || real.MissingManifests[0].Hash != outLost.MD5 {
+		t.Fatalf("real MissingManifests = %+v", real.MissingManifests)
+	}
+	if ok, _ := rem.Exists(ctx, lostMember); ok {
+		t.Fatal("lost member should have been deleted as unreferenced")
+	}
+	if ok, _ := rem.Exists(ctx, keepMember); !ok {
+		t.Fatal("referenced member was deleted")
+	}
+	if ok, _ := rem.Exists(ctx, outKeep.MD5); !ok {
+		t.Fatal("referenced manifest was deleted")
+	}
+}
+
+func TestGCCloudReportsEveryMissingManifest(t *testing.T) {
+	repo, eng, rem := newTestEngine(t)
+	ctx := context.Background()
+
+	dirA := filepath.Join(repo, "lost-a")
+	dirB := filepath.Join(repo, "lost-b")
+	writeFile(t, filepath.Join(dirA, "a.bin"), "lost-a")
+	writeFile(t, filepath.Join(dirB, "b.bin"), "lost-b")
+	ptrA, outA, err := eng.Add(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptrB, outB, err := eng.Add(dirB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{ptrA, ptrB}); err != nil {
+		t.Fatal(err)
+	}
+	memberA := readManifest(t, eng, outA.MD5)[0].MD5
+	memberB := readManifest(t, eng, outB.MD5)[0].MD5
+
+	for _, h := range []string{outA.MD5, outB.MD5} {
+		if _, _, err := eng.Cache.Remove(h); err != nil {
+			t.Fatal(err)
+		}
+		rem.mu.Lock()
+		delete(rem.objs, h)
+		rem.mu.Unlock()
+	}
+
+	res, err := eng.GCWithOptions(ctx, []string{ptrA, ptrB}, GCOptions{
+		DryRun:    true,
+		Cloud:     true,
+		Workspace: true,
+	})
+	if err != nil {
+		t.Fatalf("cloud GC dry with two lost manifests: %v", err)
+	}
+	if len(res.MissingManifests) != 2 {
+		t.Fatalf("MissingManifests = %+v, want both lost manifests", res.MissingManifests)
+	}
+	got := map[string]string{}
+	for _, m := range res.MissingManifests {
+		got[m.Hash] = m.Source
+	}
+	if got[outA.MD5] != ptrA || got[outB.MD5] != ptrB {
+		t.Fatalf("MissingManifests = %+v, want %s->%s and %s->%s", res.MissingManifests, outA.MD5, ptrA, outB.MD5, ptrB)
+	}
+	if !containsHash(res.CloudRemovedList, memberA) || !containsHash(res.CloudRemovedList, memberB) {
+		t.Fatalf("dry-run cloud removed %v, want both lost members", res.CloudRemovedList)
+	}
+	if ok, _ := rem.Exists(ctx, memberA); !ok {
+		t.Fatal("dry-run deleted lost member A")
+	}
+	if ok, _ := rem.Exists(ctx, memberB); !ok {
+		t.Fatal("dry-run deleted lost member B")
+	}
+}
+
+func containsHash(list []string, hash string) bool {
+	for _, h := range list {
+		if h == hash {
+			return true
+		}
+	}
+	return false
+}

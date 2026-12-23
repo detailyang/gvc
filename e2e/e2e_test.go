@@ -1220,3 +1220,130 @@ func TestE2ERemoveAndCloudGC(t *testing.T) {
 		t.Fatalf("branch.bin object should have been preserved on remote: %v", err)
 	}
 }
+
+func TestE2EGCMissingDirManifests(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	remoteDir := filepath.Join(root, "remote")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mustOK(t, runGVC(t, repo, nil, "init", remoteDir), "init")
+
+	writeFile(t, filepath.Join(repo, "keep", "keep.bin"), []byte("keep-member"))
+	writeFile(t, filepath.Join(repo, "lost-a", "a.bin"), []byte("lost-a-member"))
+	writeFile(t, filepath.Join(repo, "lost-b", "b.bin"), []byte("lost-b-member"))
+	mustOK(t, runGVC(t, repo, nil, "add", "keep", "lost-a", "lost-b"), "add dirs")
+	mustOK(t, runGVC(t, repo, nil, "push"), "push dirs")
+
+	keepManifest := pointerMD5(t, filepath.Join(repo, "keep.gvc"))
+	lostAManifest := pointerMD5(t, filepath.Join(repo, "lost-a.gvc"))
+	lostBManifest := pointerMD5(t, filepath.Join(repo, "lost-b.gvc"))
+	keepMember := md5Bytes([]byte("keep-member"))
+	lostAMember := md5Bytes([]byte("lost-a-member"))
+	lostBMember := md5Bytes([]byte("lost-b-member"))
+
+	removeCacheObject(t, repo, keepManifest)
+	removeCacheObject(t, repo, lostAManifest)
+	removeCacheObject(t, repo, lostBManifest)
+	removeRemoteObject(t, remoteDir, lostAManifest)
+	removeRemoteObject(t, remoteDir, lostBManifest)
+
+	localDry := runGVC(t, repo, nil, "gc", "--dry")
+	mustFail(t, localDry, "local gc dry with missing manifests", "cannot gc")
+	mustContain(t, localDry.stderr, keepManifest, "local gc lists recoverable missing manifest")
+	mustContain(t, localDry.stderr, lostAManifest, "local gc lists first lost manifest")
+	mustContain(t, localDry.stderr, lostBManifest, "local gc lists second lost manifest")
+
+	dry := mustOK(t, runGVC(t, repo, nil, "gc", "--cloud", "--workspace", "--dry"), "cloud gc dry with lost manifests")
+	mustContain(t, dry.stderr, lostAManifest, "cloud gc warns about first lost manifest")
+	mustContain(t, dry.stderr, lostBManifest, "cloud gc warns about second lost manifest")
+	mustContain(t, dry.stderr, "may be deleted as unreferenced", "cloud gc warning explains member risk")
+	if strings.Contains(dry.stderr, keepManifest) {
+		t.Fatalf("cloud gc warned about recoverable manifest %s:\n%s", keepManifest, dry.stderr)
+	}
+	mustContain(t, dry.stdout, lostAMember, "dry-run lists lost member A")
+	mustContain(t, dry.stdout, lostBMember, "dry-run lists lost member B")
+	if strings.Contains(dry.stdout, keepMember) {
+		t.Fatalf("dry-run listed referenced member %s:\n%s", keepMember, dry.stdout)
+	}
+	if _, err := os.Stat(remoteObjectPath(remoteDir, lostAMember)); err != nil {
+		t.Fatalf("dry-run deleted lost member A: %v", err)
+	}
+	if _, err := os.Stat(remoteObjectPath(remoteDir, keepMember)); err != nil {
+		t.Fatalf("dry-run deleted kept member: %v", err)
+	}
+	if _, err := os.Stat(remoteObjectPath(remoteDir, keepManifest)); err != nil {
+		t.Fatalf("dry-run deleted recoverable manifest: %v", err)
+	}
+
+	real := mustOK(t, runGVC(t, repo, nil, "gc", "--cloud", "--workspace", "--force"), "cloud gc force with lost manifests")
+	mustContain(t, real.stderr, lostAManifest, "real cloud gc still warns about lost manifests")
+	if _, err := os.Stat(remoteObjectPath(remoteDir, lostAMember)); !os.IsNotExist(err) {
+		t.Fatal("lost member A should have been deleted from remote")
+	}
+	if _, err := os.Stat(remoteObjectPath(remoteDir, lostBMember)); !os.IsNotExist(err) {
+		t.Fatal("lost member B should have been deleted from remote")
+	}
+	if _, err := os.Stat(remoteObjectPath(remoteDir, keepMember)); err != nil {
+		t.Fatalf("referenced member should remain on remote: %v", err)
+	}
+	if _, err := os.Stat(remoteObjectPath(remoteDir, keepManifest)); err != nil {
+		t.Fatalf("manifest recovered from remote should remain: %v", err)
+	}
+}
+
+func pointerMD5(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "md5:") || strings.HasPrefix(line, "- md5:") {
+			return strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "- "), "md5:"))
+		}
+	}
+	t.Fatalf("no md5 in pointer %s:\n%s", path, data)
+	return ""
+}
+
+func remoteObjectPath(remoteDir, hash string) string {
+	name := hash
+	suffix := ""
+	if strings.HasSuffix(hash, ".dir") {
+		name = strings.TrimSuffix(hash, ".dir")
+		suffix = ".dir"
+	}
+	return filepath.Join(remoteDir, "files", "md5", name[:2], name[2:]+suffix)
+}
+
+func removeRemoteObject(t *testing.T, remoteDir, hash string) {
+	t.Helper()
+	p := remoteObjectPath(remoteDir, hash)
+	if err := os.Chmod(p, 0o644); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatalf("remove remote object %s: %v", hash, err)
+	}
+}
+
+func removeCacheObject(t *testing.T, repo, hash string) {
+	t.Helper()
+	name := hash
+	suffix := ""
+	if strings.HasSuffix(hash, ".dir") {
+		name = strings.TrimSuffix(hash, ".dir")
+		suffix = ".dir"
+	}
+	p := filepath.Join(repo, ".gvc", "cache", "files", "md5", name[:2], name[2:]+suffix)
+	if err := os.Chmod(p, 0o644); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatalf("remove cache object %s: %v", hash, err)
+	}
+}

@@ -1338,6 +1338,12 @@ func cmdGC(gf globalFlags, args []string) error {
 	if err != nil {
 		return err
 	}
+	for _, m := range res.MissingManifests {
+		fmt.Fprintf(os.Stderr, "gvc: warning: dir manifest %s for %s is missing from local cache and remote; member objects of this directory cannot be preserved and may be deleted as unreferenced\n", m.Hash, m.Source)
+	}
+	if n := len(res.MissingManifests); n > 0 {
+		fmt.Fprintf(os.Stderr, "gvc: warning: %d preserved directory manifest(s) unreadable; review the deletion list before removing objects\n", n)
+	}
 	verb := "removed"
 	if *dry {
 		verb = "would remove"
@@ -1500,7 +1506,8 @@ Commands:
   fsck [--cloud] [target]    Verify cache/remote object integrity (full MD5 check)
   gc [options] [target]      Prune unreferenced cache and optional --cloud remote objects
                              (--dry, --cloud, --workspace, --all-branches, --all-tags,
-                              --all-commits, --force)
+                              --all-commits, --force). Cloud GC warns and continues when a
+                             preserved .dir manifest is missing locally and on the remote.
   check                      Verify remote connectivity and auth (read-only)
   list-url [remote://name]   List top-level entries on the remote
   remote <list|add>          List or configure remotes
