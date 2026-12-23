@@ -175,13 +175,16 @@ gvc [global flags] <command> [args...]
 Commands:
   init [remote-url]          Initialize .gvc/ (gdrive://, Drive URL, s3://, or local directory)
   add <path>...              Hash files/dirs into CAS cache and write .gvc pointers
+  remove [--outs] <target>   Untrack .gvc pointers and clean .gitignore (alias: rm)
   push [target.gvc...]       Upload tracked objects to remote (gdrive://, s3://, local)
   pull [target.gvc...]       Fetch objects from remote and checkout to workspace
   fetch [target.gvc...]      Download objects into local cache without checkout
   checkout [target.gvc...]   Materialize cached objects into workspace
   status [--cloud] [target]  Show cache/remote sync state (adds missing=N counts)
   fsck [--cloud] [target]    Recompute MD5 of every referenced object; fail on missing/corrupt
-  gc [--dry] [target]        Remove cache objects unreferenced by .gvc pointers
+  gc [options] [target]      Prune unreferenced cache and optional --cloud remote objects
+                             (--dry, --cloud, --workspace, --all-branches, --all-tags,
+                              --all-commits, --force)
   check                      Verify remote connectivity and auth (read-only)
   list-url [remote://name]   List top-level entries on the remote
   remote <list|add>          List or configure remotes
@@ -193,7 +196,7 @@ Commands:
 
 - **Integrity chain**: cache objects are written `0444`, `checkout` copies and verifies MD5 while streaming, `push` verifies every object before uploading, and directory manifests are always uploaded after their member objects. `gvc fsck` recomputes the full MD5 of every referenced object (add `--cloud` to also check remote presence), and `gvc status` expands `.dir` manifests so a partially missing cache/remote reports `missing=N` / `missing_remote=N` instead of a false `true`.
 - **Self-healing pull**: if a local cache object is corrupt, `gvc pull` drops it and re-fetches it from the remote once; `gvc fsck` then confirms a clean cache.
-- **GC**: `gvc gc --dry` lists unreferenced objects in the local cache (both canonical `files/md5/...` and legacy `<2>/<30>` layouts); `gvc gc` deletes them. GC refuses to run if a referenced `.dir` manifest is missing from the cache, because its members cannot be enumerated safely.
+- **GC & Remove**: `gvc remove [--outs] <target.gvc>` untracks a pointer and cleans `.gitignore` without touching cached or remote objects. `gvc gc --dry` lists unreferenced objects in the local cache (both canonical `files/md5/...` and legacy `<2>/<30>` layouts); `gvc gc` deletes them and preserves sibling Git worktrees when `GVC_CACHE_DIR` is shared. Pass `--cloud` to also prune remote objects (Google Drive, S3/R2, or local remotes): cloud GC requires an explicit retention scope (`--workspace`, `--all-branches`, `--all-tags`, and/or `--all-commits`) and requires `--force` when not using `--dry`. GC refuses to run if any preserved `.dir` manifest cannot be read (fetching historical manifests from the remote during `--cloud` runs).
 - **Local / NAS remotes**: `gvc init /mnt/nas/store`, `gvc remote add -d nas /mnt/nas/store`, `local://./store`, or `file:///mnt/nas/store`. Objects land in the canonical CAS layout (`files/md5/<2>/<30>[.dir]`), written `0444` and verified on push, so a plain mounted disk is a first-class remote. Relative paths resolve against the repository root.
 - **checkout mode**: copy (default) keeps cache objects read-only and verifiable; `[cache] type = hardlink` or `GVC_CACHE_TYPE=hardlink` enables zero-copy hardlinks, with the trade-off that workspace edits/chmods mutate the shared cache inode.
 

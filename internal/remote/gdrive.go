@@ -12,6 +12,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -647,6 +648,185 @@ func (g *GDrive) List(ctx context.Context) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+type gdriveChild struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	MimeType string `json:"mimeType"`
+	Size     string `json:"size"`
+}
+
+func (g *GDrive) listChildren(ctx context.Context, parentID string, folderOnly bool) ([]gdriveChild, error) {
+	q := fmt.Sprintf("'%s' in parents and trashed = false", parentID)
+	if folderOnly {
+		q += fmt.Sprintf(" and mimeType = '%s'", gdriveFolderMIME)
+	} else {
+		q += fmt.Sprintf(" and mimeType != '%s'", gdriveFolderMIME)
+	}
+	var out []gdriveChild
+	pageToken := ""
+	for {
+		u := fmt.Sprintf("%s/files?q=%s&fields=nextPageToken,files(id,name,mimeType,size)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true",
+			g.apiBase, url.QueryEscape(q))
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		resp, err := g.doAuthorized(ctx, func(token string) (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			return req, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("gdrive list children HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var res struct {
+			NextPageToken string        `json:"nextPageToken"`
+			Files         []gdriveChild `json:"files"`
+		}
+		if err := json.Unmarshal(body, &res); err != nil {
+			return nil, err
+		}
+		out = append(out, res.Files...)
+		if res.NextPageToken == "" || len(out) > 1_000_000 {
+			break
+		}
+		pageToken = res.NextPageToken
+	}
+	return out, nil
+}
+
+// WalkObjects visits every CAS object under the remote folder (canonical
+// files/md5/<2>/<30>[.dir] and legacy <2>/<30>[.dir] layouts).
+func (g *GDrive) WalkObjects(ctx context.Context, fn func(Object) error) error {
+	seen := make(map[string]bool)
+	walkParent := func(parentID string) error {
+		if parentID == "" {
+			return nil
+		}
+		shards, err := g.listChildren(ctx, parentID, true)
+		if err != nil {
+			return err
+		}
+		for _, shard := range shards {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if len(shard.Name) != 2 || !isHexString(shard.Name) {
+				continue
+			}
+			g.dirMu.Lock()
+			g.dirCache[parentID+"/"+shard.Name] = shard.ID
+			g.dirMu.Unlock()
+
+			files, err := g.listChildren(ctx, shard.ID, false)
+			if err != nil {
+				return err
+			}
+			for _, f := range files {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				base := strings.TrimSuffix(f.Name, ".dir")
+				if len(base) != 30 || !isHexString(base) {
+					continue
+				}
+				hash := shard.Name + f.Name
+				if seen[hash] {
+					continue
+				}
+				seen[hash] = true
+				size, _ := strconv.ParseInt(f.Size, 10, 64)
+				if err := fn(Object{Hash: hash, Size: size}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if md5Root, err := g.resolveMD5Root(ctx, false); err != nil {
+		return err
+	} else if md5Root != "" {
+		if err := walkParent(md5Root); err != nil {
+			return err
+		}
+	}
+	if baseID, err := g.resolveBaseFolder(ctx, false); err != nil {
+		return err
+	} else if baseID != "" {
+		if err := walkParent(baseID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Delete permanently removes hash from Google Drive (both canonical and legacy
+// layouts if present). Deleting a missing object is a no-op.
+func (g *GDrive) Delete(ctx context.Context, hash string) error {
+	prefix, name, err := casObjectPath(hash)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	if md5Root, err := g.resolveMD5Root(ctx, false); err != nil {
+		return err
+	} else if md5Root != "" {
+		if shardID, err := g.lookupOrCreateFolder(ctx, md5Root, prefix, false); err != nil {
+			return err
+		} else if shardID != "" {
+			if id, err := g.findChild(ctx, shardID, name, false); err != nil {
+				return err
+			} else if id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	if baseID, err := g.resolveBaseFolder(ctx, false); err != nil {
+		return err
+	} else if baseID != "" {
+		if shardID, err := g.lookupOrCreateFolder(ctx, baseID, prefix, false); err != nil {
+			return err
+		} else if shardID != "" {
+			if id, err := g.findChild(ctx, shardID, name, false); err != nil {
+				return err
+			} else if id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	for _, id := range ids {
+		u := fmt.Sprintf("%s/files/%s?supportsAllDrives=true", g.apiBase, url.PathEscape(id))
+		resp, err := g.doAuthorized(ctx, func(token string) (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			return req, nil
+		})
+		if err != nil {
+			return err
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+			return fmt.Errorf("gdrive delete %s (%s) HTTP %d: %s", hash, id, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+	}
+	return nil
 }
 
 // isGDriveRateLimit reports whether a Drive 403 error body is a transient

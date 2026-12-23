@@ -418,6 +418,97 @@ func (s *S3) List(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// WalkObjects paginates ListObjectsV2 across the configured prefix and invokes
+// fn for every valid CAS object (canonical files/md5 or legacy flat layout).
+func (s *S3) WalkObjects(ctx context.Context, fn func(Object) error) error {
+	seen := make(map[string]bool)
+	continuationToken := ""
+	stripPrefix := ""
+	if s.prefix != "" {
+		stripPrefix = s.prefix + "/"
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		q := url.Values{
+			"list-type": {"2"},
+			"max-keys":  {"1000"},
+		}
+		if stripPrefix != "" {
+			q.Set("prefix", stripPrefix)
+		}
+		if continuationToken != "" {
+			q.Set("continuation-token", continuationToken)
+		}
+		resp, err := s.signAndDo(ctx, http.MethodGet, "", q, nil, "")
+		if err != nil {
+			return err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("s3 ListObjectsV2 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var res struct {
+			IsTruncated           bool   `xml:"IsTruncated"`
+			NextContinuationToken string `xml:"NextContinuationToken"`
+			Contents              []struct {
+				Key  string `xml:"Key"`
+				Size int64  `xml:"Size"`
+			} `xml:"Contents"`
+		}
+		if err := xml.Unmarshal(body, &res); err != nil {
+			return err
+		}
+		for _, c := range res.Contents {
+			rel := c.Key
+			if stripPrefix != "" {
+				if !strings.HasPrefix(rel, stripPrefix) {
+					continue
+				}
+				rel = strings.TrimPrefix(rel, stripPrefix)
+			}
+			hash, ok := parseCASRelativeKey(rel)
+			if !ok || seen[hash] {
+				continue
+			}
+			seen[hash] = true
+			if err := fn(Object{Hash: hash, Size: c.Size}); err != nil {
+				return err
+			}
+		}
+		if !res.IsTruncated || res.NextContinuationToken == "" {
+			break
+		}
+		continuationToken = res.NextContinuationToken
+	}
+	return nil
+}
+
+// Delete removes hash from both canonical and legacy S3 key paths if present.
+func (s *S3) Delete(ctx context.Context, hash string) error {
+	for _, legacy := range []bool{false, true} {
+		key, err := s.objectKey(hash, legacy)
+		if err != nil {
+			return err
+		}
+		resp, err := s.signAndDo(ctx, http.MethodDelete, key, nil, nil, "")
+		if err != nil {
+			return err
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+			return fmt.Errorf("s3 DELETE %s HTTP %d: %s", key, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+	}
+	return nil
+}
+
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])

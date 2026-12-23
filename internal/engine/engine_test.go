@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/detailyang/gvc/internal/cache"
 	"github.com/detailyang/gvc/internal/gvc"
+	"github.com/detailyang/gvc/internal/remote"
 )
 
 type memRemote struct {
@@ -55,6 +57,26 @@ func (m *memRemote) Put(_ context.Context, hash string, srcPath string) error {
 	return nil
 }
 func (m *memRemote) List(context.Context) ([]string, error) { return nil, nil }
+func (m *memRemote) WalkObjects(_ context.Context, fn func(remote.Object) error) error {
+	m.mu.Lock()
+	objs := make([]remote.Object, 0, len(m.objs))
+	for h, data := range m.objs {
+		objs = append(objs, remote.Object{Hash: h, Size: int64(len(data))})
+	}
+	m.mu.Unlock()
+	for _, obj := range objs {
+		if err := fn(obj); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (m *memRemote) Delete(_ context.Context, hash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.objs, hash)
+	return nil
+}
 
 func TestAddPushWipePullRoundTrip(t *testing.T) {
 	repo := t.TempDir()
@@ -513,5 +535,192 @@ func TestRepeatedAddIsStable(t *testing.T) {
 	entries := readManifest(t, eng, out1.MD5)
 	if len(entries) != 2 || entries[0].RelPath != "a.txt" || entries[1].RelPath != "sub/b.txt" {
 		t.Fatalf("manifest entries = %+v, want a.txt then sub/b.txt", entries)
+	}
+}
+
+func TestRemoveUntracksAndOptionallyDeletesOuts(t *testing.T) {
+	repo, eng, rem := newTestEngine(t)
+	ctx := context.Background()
+
+	f1 := filepath.Join(repo, "a.bin")
+	f2 := filepath.Join(repo, "b.bin")
+	writeFile(t, f1, "payload-a")
+	writeFile(t, f2, "payload-b")
+	writeFile(t, filepath.Join(repo, ".gitignore"), "*.log\n")
+
+	p1, out1, err := eng.Add(f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, out2, err := eng.Add(f2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{p1, p2}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove p1 without --outs: pointer gone, .gitignore cleaned, file kept, cache/remote untouched.
+	res1, err := eng.Remove([]string{p1}, false)
+	if err != nil {
+		t.Fatalf("Remove p1: %v", err)
+	}
+	if res1.PointersRemoved != 1 || res1.OutsRemoved != 0 {
+		t.Fatalf("res1 = %+v", res1)
+	}
+	if _, err := os.Stat(p1); !os.IsNotExist(err) {
+		t.Fatalf("pointer %s still exists", p1)
+	}
+	if _, err := os.Stat(f1); err != nil {
+		t.Fatalf("output %s should be kept without --outs: %v", f1, err)
+	}
+	if !eng.Cache.Has(out1.MD5) {
+		t.Fatal("cache object should not be touched by Remove")
+	}
+	if ok, _ := rem.Exists(ctx, out1.MD5); !ok {
+		t.Fatal("remote object should not be touched by Remove")
+	}
+
+	// Remove p2 with --outs: pointer and workspace file both removed.
+	res2, err := eng.Remove([]string{p2}, true)
+	if err != nil {
+		t.Fatalf("Remove p2 --outs: %v", err)
+	}
+	if res2.PointersRemoved != 1 || res2.OutsRemoved != 1 {
+		t.Fatalf("res2 = %+v", res2)
+	}
+	if _, err := os.Stat(f2); !os.IsNotExist(err) {
+		t.Fatalf("output %s should be deleted with --outs", f2)
+	}
+	_ = out2
+
+	gi, err := os.ReadFile(filepath.Join(repo, ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(gi)) != "*.log" {
+		t.Fatalf(".gitignore = %q, want only *.log", gi)
+	}
+}
+
+func runGitTest(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func TestGCCloudWithGitHistoryAndRemoteManifestFallback(t *testing.T) {
+	repo, eng, rem := newTestEngine(t)
+	ctx := context.Background()
+
+	runGitTest(t, repo, "init", "-b", "main")
+
+	// Commit 1 (tagged v1): directory dataset v1.
+	dataDir := filepath.Join(repo, "data")
+	writeFile(t, filepath.Join(dataDir, "v1.bin"), "dataset-v1")
+	ptrDir, outV1, err := eng.Add(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{ptrDir}); err != nil {
+		t.Fatal(err)
+	}
+	v1MemberHash := readManifest(t, eng, outV1.MD5)[0].MD5
+	runGitTest(t, repo, "add", "data.gvc", ".gitignore")
+	runGitTest(t, repo, "commit", "-m", "v1")
+	runGitTest(t, repo, "tag", "v1")
+
+	// Branch feature: extra file feat.bin.
+	runGitTest(t, repo, "checkout", "-b", "feature")
+	featPath := filepath.Join(repo, "feat.bin")
+	writeFile(t, featPath, "feature-branch-data")
+	ptrFeat, outFeat, err := eng.Add(featPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{ptrFeat}); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repo, "add", "feat.bin.gvc", ".gitignore")
+	runGitTest(t, repo, "commit", "-m", "feature")
+
+	// Back to main: update dataset to v2 (so v1 is only on tag v1).
+	runGitTest(t, repo, "checkout", "main")
+	if err := os.RemoveAll(dataDir); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dataDir, "v2.bin"), "dataset-v2")
+	ptrDir2, outV2, err := eng.Add(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.Push(ctx, []string{ptrDir2}); err != nil {
+		t.Fatal(err)
+	}
+	v2MemberHash := readManifest(t, eng, outV2.MD5)[0].MD5
+	runGitTest(t, repo, "add", "data.gvc", ".gitignore")
+	runGitTest(t, repo, "commit", "-m", "v2")
+
+	// Plant an unreferenced orphan object on the remote and in local cache.
+	orphanHash, _, err := eng.Cache.PutReader(strings.NewReader("orphan-remote-blob"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanPath, _, _ := eng.Cache.Lookup(orphanHash)
+	if err := rem.Put(ctx, orphanHash, orphanPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove v1's .dir manifest from local cache to prove cloud GC fetches it from remote.
+	if _, _, err := eng.Cache.Remove(outV1.MD5); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cloud GC preserving workspace + all-branches + all-tags must keep v1, v2, and feature, deleting ONLY orphan.
+	res, err := eng.GCWithOptions(ctx, []string{ptrDir2}, GCOptions{
+		Cloud:       true,
+		Workspace:   true,
+		AllBranches: true,
+		AllTags:     true,
+	})
+	if err != nil {
+		t.Fatalf("GCWithOptions all-branches+all-tags: %v", err)
+	}
+	if res.CloudRemoved != 1 || len(res.CloudRemovedList) != 1 || res.CloudRemovedList[0] != orphanHash {
+		t.Fatalf("CloudRemoved = %+v, want only orphan %s", res, orphanHash)
+	}
+	for _, want := range []string{outV1.MD5, v1MemberHash, outV2.MD5, v2MemberHash, outFeat.MD5} {
+		if ok, _ := rem.Exists(ctx, want); !ok {
+			t.Fatalf("preserved remote object %s was unexpectedly deleted", want)
+		}
+	}
+
+	// Workspace-only cloud GC deletes v1 (manifest + member) and feature, keeping only v2.
+	resWS, err := eng.GCWithOptions(ctx, []string{ptrDir2}, GCOptions{
+		Cloud:     true,
+		Workspace: true,
+	})
+	if err != nil {
+		t.Fatalf("GCWithOptions workspace-only: %v", err)
+	}
+	if resWS.CloudRemoved != 3 || resWS.CloudKeep != 2 {
+		t.Fatalf("workspace-only cloud gc = %+v, want removed=3 kept=2", resWS)
+	}
+	if ok, _ := rem.Exists(ctx, outV2.MD5); !ok {
+		t.Fatal("v2 manifest should remain on remote")
+	}
+	if ok, _ := rem.Exists(ctx, v2MemberHash); !ok {
+		t.Fatal("v2 member should remain on remote")
+	}
+	if ok, _ := rem.Exists(ctx, outFeat.MD5); ok {
+		t.Fatal("feature object should have been deleted by workspace-only cloud gc")
 	}
 }
