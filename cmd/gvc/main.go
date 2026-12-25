@@ -1493,6 +1493,7 @@ func cmdDoctor(gf globalFlags) error {
 	}
 	fmt.Printf("repo root: %s\n", eng.RepoRoot)
 	fmt.Printf("cache dir: %s\n", eng.Cache.Root)
+	fmt.Printf("cache type: %s\n", eng.Cache.TypeString())
 	if rc, err := cfg.DefaultRemote(gf.remoteName); err == nil {
 		fmt.Printf("default remote: %s -> %s\n", rc.Name, rc.URL)
 		if resProxy, err := proxy.Resolve(gf.proxyURL, rc.Proxy, gf.noProxy); err == nil && resProxy != nil {
@@ -1547,7 +1548,7 @@ Global Flags:
 
 Environment:
   GVC_CACHE_DIR              Shared CAS cache directory across worktrees
-  GVC_CACHE_TYPE             copy (default) or hardlink checkout mode
+  GVC_CACHE_TYPE             Link strategy (default: reflink,hardlink,copy; set copy to force copies)
   GVC_PROXY                  Explicit proxy URL
 `)
 }

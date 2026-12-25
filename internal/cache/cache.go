@@ -11,30 +11,83 @@ import (
 	"strings"
 )
 
+// LinkType names a single strategy in the cache/workspace link fallback chain.
+type LinkType string
+
+const (
+	TypeReflink  LinkType = "reflink"
+	TypeHardlink LinkType = "hardlink"
+	TypeCopy     LinkType = "copy"
+)
+
+// DefaultTypes is the default fallback chain: zero-copy CoW reflink where the
+// filesystem supports it, falling back to read-only (0444) hardlink on the same
+// filesystem to avoid doubling disk usage, and finally atomic copy across
+// devices or when links are unavailable.
+var DefaultTypes = []LinkType{TypeReflink, TypeHardlink, TypeCopy}
+
 // Store manages the content-addressed local cache:
 // <root>/files/md5/<2-hex>/<30-hex>[.dir]
 type Store struct {
 	Root string
 
-	// Hardlink enables zero-copy hardlink checkouts. It is off by default:
-	// a hardlinked workspace file shares its inode with the immutable cache
-	// object, so an in-place edit (or chmod) of the workspace file mutates the
-	// cache and silently corrupts the object. With copy checkouts the cache
-	// object keeps its 0444 protection and every checkout is integrity-checked.
-	Hardlink bool
+	// Types defines the ordered fallback chain for PutFile and CheckoutFile.
+	// When empty, DefaultTypes ("reflink,hardlink,copy") is used.
+	Types []LinkType
 }
 
-// SetType configures the checkout strategy from a comma-separated list
-// (e.g. "reflink,copy" or "hardlink"). Only "hardlink" changes behaviour;
-// everything else selects the safe copy default.
+// EffectiveTypes returns the active strategy chain in priority order.
+func (s *Store) EffectiveTypes() []LinkType {
+	if len(s.Types) > 0 {
+		return s.Types
+	}
+	return DefaultTypes
+}
+
+// TypeString formats the active strategy chain as a comma-separated string.
+func (s *Store) TypeString() string {
+	ts := s.EffectiveTypes()
+	parts := make([]string, len(ts))
+	for i, t := range ts {
+		parts[i] = string(t)
+	}
+	return strings.Join(parts, ",")
+}
+
+// SetType configures the link strategy from a comma-separated list
+// (e.g. "reflink,hardlink,copy", "hardlink,copy", or "copy").
+// Empty input resets to DefaultTypes ("reflink,hardlink,copy").
 func (s *Store) SetType(spec string) {
-	s.Hardlink = false
-	for _, part := range strings.Split(spec, ",") {
-		if strings.EqualFold(strings.TrimSpace(part), "hardlink") {
-			s.Hardlink = true
-			return
+	if strings.TrimSpace(spec) == "" {
+		s.Types = nil
+		return
+	}
+	var parsed []LinkType
+	seen := map[LinkType]bool{}
+	for _, raw := range strings.Split(spec, ",") {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case string(TypeReflink):
+			if !seen[TypeReflink] {
+				parsed = append(parsed, TypeReflink)
+				seen[TypeReflink] = true
+			}
+		case string(TypeHardlink):
+			if !seen[TypeHardlink] {
+				parsed = append(parsed, TypeHardlink)
+				seen[TypeHardlink] = true
+			}
+		case string(TypeCopy):
+			if !seen[TypeCopy] {
+				parsed = append(parsed, TypeCopy)
+				seen[TypeCopy] = true
+			}
 		}
 	}
+	if len(parsed) == 0 {
+		s.Types = nil
+		return
+	}
+	s.Types = parsed
 }
 
 // Open opens (or prepares) the cache directory for repoRoot.
@@ -96,14 +149,135 @@ func (s *Store) Has(hash string) bool {
 	return err == nil && ok
 }
 
-// PutFile copies srcPath into the CAS cache atomically, returning its MD5 hex and size.
+// hashFile computes the MD5 hex digest and byte size of path without copying it.
+func hashFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := md5.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// PutFile stores srcPath into the CAS cache atomically, returning its MD5 hex
+// and size. It follows Store.EffectiveTypes() (reflink -> read-only hardlink ->
+// copy) so adding workspace files does not double local disk usage.
 func (s *Store) PutFile(srcPath string) (string, int64, error) {
+	hash, size, err := hashFile(srcPath)
+	if err != nil {
+		return "", 0, err
+	}
+	dst, err := s.ObjectPath(hash)
+	if err != nil {
+		return "", 0, err
+	}
+	if dstInfo, err := os.Stat(dst); err == nil {
+		// Cache object already exists. If zero-copy linking is enabled and
+		// srcPath is a separate physical copy, relink srcPath to dst so
+		// duplicate disk blocks are reclaimed immediately.
+		if srcInfo, sErr := os.Stat(srcPath); sErr == nil && !os.SameFile(srcInfo, dstInfo) {
+			s.tryDeduplicateWorkspace(dst, srcPath)
+		}
+		return hash, size, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return "", 0, err
+	}
+
+	for _, lt := range s.EffectiveTypes() {
+		switch lt {
+		case TypeReflink:
+			if err := reflinkFile(srcPath, dst, 0o444); err == nil {
+				return hash, size, nil
+			} else if _, stErr := os.Stat(dst); stErr == nil {
+				return hash, size, nil
+			}
+		case TypeHardlink:
+			if err := hardlinkIntoCache(srcPath, dst); err == nil {
+				return hash, size, nil
+			} else if _, stErr := os.Stat(dst); stErr == nil {
+				return hash, size, nil
+			}
+		case TypeCopy:
+			f, err := os.Open(srcPath)
+			if err != nil {
+				return "", 0, err
+			}
+			defer f.Close()
+			return s.PutReader(f, hash)
+		}
+	}
+
+	// Final fallback if the configured list had no copy entry and links failed.
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
-	return s.PutReader(f, "")
+	return s.PutReader(f, hash)
+}
+
+func hardlinkIntoCache(srcPath, dstPath string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".gvc-hl-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(tmpName)
+	defer func() { _ = os.Remove(tmpName) }()
+
+	if err := os.Link(srcPath, tmpName); err != nil {
+		return err
+	}
+	// Protect the shared inode as read-only (0444) so accidental in-place edits
+	// fail with EACCES instead of silently corrupting the CAS object.
+	_ = os.Chmod(tmpName, 0o444)
+	if err := os.Rename(tmpName, dstPath); err != nil {
+		if _, stErr := os.Stat(dstPath); stErr == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// tryDeduplicateWorkspace replaces wsPath atomically with a reflink or
+// read-only hardlink to the existing cache object cachePath when permitted by
+// Store.EffectiveTypes(). Failures are non-fatal (wsPath stays intact).
+func (s *Store) tryDeduplicateWorkspace(cachePath, wsPath string) {
+	for _, lt := range s.EffectiveTypes() {
+		switch lt {
+		case TypeReflink:
+			if err := reflinkFile(cachePath, wsPath, 0o644); err == nil {
+				return
+			}
+		case TypeHardlink:
+			_ = os.Chmod(cachePath, 0o444)
+			tmp, err := os.CreateTemp(filepath.Dir(wsPath), ".gvc-dedup-*.tmp")
+			if err != nil {
+				return
+			}
+			tmpName := tmp.Name()
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			if err := os.Link(cachePath, tmpName); err != nil {
+				return
+			}
+			if err := os.Rename(tmpName, wsPath); err != nil {
+				_ = os.Remove(tmpName)
+				return
+			}
+			return
+		case TypeCopy:
+			return
+		}
+	}
 }
 
 // PutBytes writes raw bytes (e.g. a .dir manifest) into the CAS cache under the given hash.
@@ -209,10 +383,10 @@ func (s *Store) PutReader(r io.Reader, expectedHash string) (string, int64, erro
 	return targetHash, n, nil
 }
 
-// CheckoutFile materializes a cached object to dstPath. By default it copies
-// and verifies the object's MD5 while streaming, so corrupt cache entries are
-// never written into the workspace and the cache object keeps its 0444 mode.
-// Hardlink checkouts are opt-in via Store.Hardlink.
+// CheckoutFile materializes a cached object to dstPath following
+// Store.EffectiveTypes() (default: reflink -> read-only hardlink -> copy).
+// Cache integrity is verified before materializing so corrupt cache entries are
+// never written into the workspace and Pull can self-heal.
 func (s *Store) CheckoutFile(hash, dstPath string) error {
 	src, ok, err := s.Lookup(hash)
 	if err != nil {
@@ -224,25 +398,72 @@ func (s *Store) CheckoutFile(hash, dstPath string) error {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return err
 	}
-	// Remove an existing destination. Unlink does not need write permission on
-	// the file itself, so the happy path never touches the shared inode's mode.
-	if _, err := os.Lstat(dstPath); err == nil {
-		if err := os.Remove(dstPath); err != nil {
-			// Windows refuses to unlink read-only files; retry after chmod.
-			_ = os.Chmod(dstPath, 0o644)
-			if err := os.Remove(dstPath); err != nil {
-				return err
-			}
-		}
-	}
-	if s.Hardlink {
-		if err := os.Link(src, dstPath); err == nil {
-			// The link shares its inode with the cache object, so this chmod
-			// also makes the cache object writable. That is the documented
-			// trade-off of hardlink mode.
-			_ = os.Chmod(dstPath, 0o644)
+
+	types := s.EffectiveTypes()
+	// Verify integrity upfront when attempting zero-copy link strategies so
+	// corrupt cache objects are rejected before touching dstPath.
+	verified := false
+	verifyOnce := func() error {
+		if verified {
 			return nil
 		}
+		if err := verifyFile(src, hash); err != nil {
+			return err
+		}
+		verified = true
+		return nil
+	}
+
+	removeExisting := func() error {
+		if _, err := os.Lstat(dstPath); err == nil {
+			if err := os.Remove(dstPath); err != nil {
+				// Windows refuses to unlink read-only files; retry after chmod.
+				_ = os.Chmod(dstPath, 0o644)
+				if err := os.Remove(dstPath); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	for _, lt := range types {
+		switch lt {
+		case TypeReflink:
+			if err := verifyOnce(); err != nil {
+				return err
+			}
+			if err := reflinkFile(src, dstPath, 0o644); err == nil {
+				return nil
+			}
+		case TypeHardlink:
+			if err := verifyOnce(); err != nil {
+				return err
+			}
+			// Keep the shared inode read-only (0444) to prevent accidental
+			// in-place edits from silently corrupting the cache object.
+			_ = os.Chmod(src, 0o444)
+			if dstInfo, err := os.Lstat(dstPath); err == nil {
+				if srcInfo, sErr := os.Stat(src); sErr == nil && os.SameFile(srcInfo, dstInfo) {
+					return nil
+				}
+			}
+			if err := removeExisting(); err != nil {
+				return err
+			}
+			if err := os.Link(src, dstPath); err == nil {
+				return nil
+			}
+		case TypeCopy:
+			if err := removeExisting(); err != nil {
+				return err
+			}
+			return copyFileAtomic(src, dstPath, hash)
+		}
+	}
+
+	if err := removeExisting(); err != nil {
+		return err
 	}
 	return copyFileAtomic(src, dstPath, hash)
 }
@@ -290,16 +511,8 @@ var ErrObjectNotFound = errors.New("object not found in local cache")
 // not match its hash.
 var ErrObjectCorrupt = errors.New("object corrupt in local cache")
 
-// Verify recomputes the MD5 of a cached object and compares it with its hash.
-func (s *Store) Verify(hash string) error {
-	p, ok, err := s.Lookup(hash)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("%s: %w", hash, ErrObjectNotFound)
-	}
-	f, err := os.Open(p)
+func verifyFile(path, hash string) error {
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
@@ -312,6 +525,18 @@ func (s *Store) Verify(hash string) error {
 		return fmt.Errorf("object %s is corrupt (md5 %s): %w", hash, got, ErrObjectCorrupt)
 	}
 	return nil
+}
+
+// Verify recomputes the MD5 of a cached object and compares it with its hash.
+func (s *Store) Verify(hash string) error {
+	p, ok, err := s.Lookup(hash)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%s: %w", hash, ErrObjectNotFound)
+	}
+	return verifyFile(p, hash)
 }
 
 // Object describes one content-addressed file in the cache.

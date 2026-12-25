@@ -46,8 +46,9 @@ func TestVerifyDetectsCorruption(t *testing.T) {
 	}
 }
 
-func TestCheckoutDefaultCopiesAndProtectsCache(t *testing.T) {
-	s := &Store{Root: t.TempDir()}
+func TestCheckoutDefaultZeroCopyAndProtectsCache(t *testing.T) {
+	base := t.TempDir()
+	s := &Store{Root: filepath.Join(base, "cache")}
 	hash := putString(t, s, "payload-v1")
 	cachePath, _, err := s.Lookup(hash)
 	if err != nil {
@@ -57,7 +58,7 @@ func TestCheckoutDefaultCopiesAndProtectsCache(t *testing.T) {
 		t.Fatalf("cache object mode = %o err=%v, want 0444", st.Mode().Perm(), err)
 	}
 
-	ws := filepath.Join(t.TempDir(), "nested", "file.bin")
+	ws := filepath.Join(base, "ws", "nested", "file.bin")
 	if err := s.CheckoutFile(hash, ws); err != nil {
 		t.Fatalf("CheckoutFile: %v", err)
 	}
@@ -69,26 +70,24 @@ func TestCheckoutDefaultCopiesAndProtectsCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if os.SameFile(wsInfo, cacheInfo) {
-		t.Fatal("default checkout must copy, not hardlink to the cache object")
-	}
-	if wsInfo.Mode().Perm() != 0o644 {
-		t.Fatalf("workspace file mode = %o, want 0644", wsInfo.Mode().Perm())
-	}
+	// Default strategy is reflink -> hardlink -> copy.
+	// On reflink-capable FS, ws is an independent CoW clone (0644) and cache stays 0444.
+	// On non-reflink FS (e.g. ext4), ws hardlinks to cache and BOTH stay 0444 read-only.
 	if cacheInfo.Mode().Perm() != 0o444 {
 		t.Fatalf("cache object mode changed to %o, want 0444", cacheInfo.Mode().Perm())
 	}
-
-	// Editing the workspace file must never touch the cache object.
-	if err := os.WriteFile(ws, []byte("edited-in-workspace"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Verify(hash); err != nil {
-		t.Fatalf("cache object changed after workspace edit: %v", err)
+	if os.SameFile(wsInfo, cacheInfo) {
+		if wsInfo.Mode().Perm() != 0o444 {
+			t.Fatalf("hardlinked workspace file mode = %o, want 0444 read-only protection", wsInfo.Mode().Perm())
+		}
+	} else {
+		if wsInfo.Mode().Perm() != 0o644 {
+			t.Fatalf("reflinked/copied workspace file mode = %o, want 0644", wsInfo.Mode().Perm())
+		}
 	}
 
 	// Overwriting an existing (even read-only) destination works.
-	ro := filepath.Join(t.TempDir(), "ro.bin")
+	ro := filepath.Join(base, "ro.bin")
 	if err := os.WriteFile(ro, []byte("old"), 0o444); err != nil {
 		t.Fatal(err)
 	}
@@ -101,42 +100,21 @@ func TestCheckoutDefaultCopiesAndProtectsCache(t *testing.T) {
 	}
 }
 
-func TestCheckoutRefusesCorruptCacheObject(t *testing.T) {
-	s := &Store{Root: t.TempDir()}
-	hash := putString(t, s, "good-bytes")
-	p, _, err := s.Lookup(hash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(p, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte("corrupted"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	dst := filepath.Join(t.TempDir(), "out.bin")
-	err = s.CheckoutFile(hash, dst)
-	if err == nil || !strings.Contains(err.Error(), "corrupt") {
-		t.Fatalf("CheckoutFile corrupt: got %v, want corrupt error", err)
-	}
-	if _, statErr := os.Stat(dst); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("corrupt object must not be materialized; dst stat err=%v", statErr)
-	}
-}
-
-func TestCheckoutHardlinkOptIn(t *testing.T) {
-	s := &Store{Root: t.TempDir(), Hardlink: true}
-	hash := putString(t, s, "linked-bytes")
+func TestCheckoutCopyMode(t *testing.T) {
+	base := t.TempDir()
+	s := &Store{Root: filepath.Join(base, "cache")}
+	s.SetType("copy")
+	hash := putString(t, s, "payload-copy")
 	cachePath, _, err := s.Lookup(hash)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dst := filepath.Join(t.TempDir(), "linked.bin")
-	if err := s.CheckoutFile(hash, dst); err != nil {
-		t.Fatalf("CheckoutFile: %v", err)
+
+	ws := filepath.Join(base, "ws", "file.bin")
+	if err := s.CheckoutFile(hash, ws); err != nil {
+		t.Fatalf("CheckoutFile copy: %v", err)
 	}
-	wsInfo, err := os.Stat(dst)
+	wsInfo, err := os.Stat(ws)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,27 +122,113 @@ func TestCheckoutHardlinkOptIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !os.SameFile(wsInfo, cacheInfo) {
-		t.Fatal("Hardlink mode must link the cache object into the workspace")
+	if os.SameFile(wsInfo, cacheInfo) {
+		t.Fatal("copy mode must not hardlink to the cache object")
 	}
 	if wsInfo.Mode().Perm() != 0o644 {
-		t.Fatalf("hardlink workspace file must be writable, mode=%o", wsInfo.Mode().Perm())
+		t.Fatalf("workspace file mode = %o, want 0644", wsInfo.Mode().Perm())
+	}
+	if cacheInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("cache object mode = %o, want 0444", cacheInfo.Mode().Perm())
+	}
+	if err := os.WriteFile(ws, []byte("edited-in-workspace"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Verify(hash); err != nil {
+		t.Fatalf("cache object changed after workspace edit: %v", err)
+	}
+}
+
+func TestCheckoutRefusesCorruptCacheObject(t *testing.T) {
+	for _, mode := range []string{"", "hardlink,copy", "copy"} {
+		s := &Store{Root: t.TempDir()}
+		s.SetType(mode)
+		hash := putString(t, s, "good-bytes")
+		p, _, err := s.Lookup(hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("corrupted"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		dst := filepath.Join(t.TempDir(), "out.bin")
+		err = s.CheckoutFile(hash, dst)
+		if err == nil || !errors.Is(err, ErrObjectCorrupt) {
+			t.Fatalf("mode=%q CheckoutFile corrupt: got %v, want ErrObjectCorrupt", mode, err)
+		}
+		if _, statErr := os.Stat(dst); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("mode=%q corrupt object must not be materialized; dst stat err=%v", mode, statErr)
+		}
+	}
+}
+
+func TestPutFileZeroCopyAndDeduplicate(t *testing.T) {
+	base := t.TempDir()
+	s := &Store{Root: filepath.Join(base, "cache")}
+	s.SetType("hardlink,copy")
+
+	ws := filepath.Join(base, "ws", "data.bin")
+	if err := os.MkdirAll(filepath.Dir(ws), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ws, []byte("dedup-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash, size, err := s.PutFile(ws)
+	if err != nil || size != int64(len("dedup-payload")) {
+		t.Fatalf("PutFile: hash=%s size=%d err=%v", hash, size, err)
+	}
+	cachePath, ok, err := s.Lookup(hash)
+	if err != nil || !ok {
+		t.Fatalf("Lookup: ok=%v err=%v", ok, err)
+	}
+	wsInfo, _ := os.Stat(ws)
+	cacheInfo, _ := os.Stat(cachePath)
+	if !os.SameFile(wsInfo, cacheInfo) {
+		t.Fatal("PutFile in hardlink mode must link without duplicating data")
+	}
+	if cacheInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("cache mode = %o, want 0444", cacheInfo.Mode().Perm())
+	}
+
+	// A second separate file with identical bytes is deduplicated onto the cache inode.
+	ws2 := filepath.Join(base, "ws", "data2.bin")
+	if err := os.WriteFile(ws2, []byte("dedup-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.PutFile(ws2); err != nil {
+		t.Fatalf("PutFile duplicate: %v", err)
+	}
+	ws2Info, _ := os.Stat(ws2)
+	if !os.SameFile(ws2Info, cacheInfo) {
+		t.Fatal("PutFile must deduplicate identical workspace file onto existing cache object")
 	}
 }
 
 func TestSetType(t *testing.T) {
 	s := &Store{Root: t.TempDir()}
+	if got := s.TypeString(); got != "reflink,hardlink,copy" {
+		t.Fatalf("default TypeString = %q, want reflink,hardlink,copy", got)
+	}
+	s.SetType("copy")
+	if got := s.TypeString(); got != "copy" {
+		t.Fatalf("TypeString(copy) = %q, want copy", got)
+	}
 	s.SetType("reflink,copy")
-	if s.Hardlink {
-		t.Fatal("reflink,copy must keep copy mode")
+	if got := s.TypeString(); got != "reflink,copy" {
+		t.Fatalf("TypeString(reflink,copy) = %q, want reflink,copy", got)
 	}
 	s.SetType("hardlink,copy")
-	if !s.Hardlink {
-		t.Fatal("hardlink must enable link mode")
+	if got := s.TypeString(); got != "hardlink,copy" {
+		t.Fatalf("TypeString(hardlink,copy) = %q, want hardlink,copy", got)
 	}
 	s.SetType("")
-	if s.Hardlink {
-		t.Fatal("empty type must reset to copy default")
+	if got := s.TypeString(); got != "reflink,hardlink,copy" {
+		t.Fatalf("empty SetType = %q, want default reflink,hardlink,copy", got)
 	}
 }
 
