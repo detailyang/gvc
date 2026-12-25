@@ -334,17 +334,17 @@ func TestE2ELocalRemoteFullCycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if os.SameFile(wsInfo, cacheInfo) {
-		t.Fatal("default checkout must copy, not hardlink")
-	}
-	if wsInfo.Mode().Perm() != 0o644 {
-		t.Fatalf("workspace file mode = %o, want 0644", wsInfo.Mode().Perm())
-	}
 	if cacheInfo.Mode().Perm() != 0o444 {
 		t.Fatalf("cache object mode = %o, want 0444", cacheInfo.Mode().Perm())
 	}
+	if os.SameFile(wsInfo, cacheInfo) && wsInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("hardlinked workspace file mode = %o, want 0444", wsInfo.Mode().Perm())
+	}
 
-	// Editing the workspace file must not corrupt the cache.
+	// Replacing the workspace file (atomic unlink+write) must not corrupt the cache.
+	if err := os.Remove(wsPath); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(wsPath, []byte("dirty-edit"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -575,11 +575,11 @@ func TestE2EHardlinkOptIn(t *testing.T) {
 	ws := filepath.Join(repo, "data", "a.txt")
 	cachePath := cacheObjectPath(repo, md5Bytes(payload))
 
-	// Default: copy.
+	// Default: reflink -> read-only hardlink -> copy (cache stays 0444).
 	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
 		t.Fatal(err)
 	}
-	mustOK(t, runGVC(t, repo, nil, "checkout"), "checkout copy")
+	mustOK(t, runGVC(t, repo, nil, "checkout"), "checkout default")
 	wsInfo, err := os.Stat(ws)
 	if err != nil {
 		t.Fatal(err)
@@ -588,18 +588,18 @@ func TestE2EHardlinkOptIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if os.SameFile(wsInfo, cacheInfo) {
-		t.Fatal("default mode must copy")
-	}
 	if cacheInfo.Mode().Perm() != 0o444 {
-		t.Fatalf("cache mode = %o, want 0444 in copy mode", cacheInfo.Mode().Perm())
+		t.Fatalf("cache mode = %o, want 0444", cacheInfo.Mode().Perm())
+	}
+	if os.SameFile(wsInfo, cacheInfo) && wsInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("hardlink workspace file mode = %o, want 0444", wsInfo.Mode().Perm())
 	}
 
-	// Opt-in hardlink mode via GVC_CACHE_TYPE.
+	// Explicit copy mode via GVC_CACHE_TYPE=copy.
 	if err := os.RemoveAll(filepath.Join(repo, "data")); err != nil {
 		t.Fatal(err)
 	}
-	mustOK(t, runGVC(t, repo, []string{"GVC_CACHE_TYPE=hardlink"}, "checkout"), "checkout hardlink")
+	mustOK(t, runGVC(t, repo, []string{"GVC_CACHE_TYPE=copy"}, "checkout"), "checkout copy")
 	wsInfo, err = os.Stat(ws)
 	if err != nil {
 		t.Fatal(err)
@@ -608,11 +608,11 @@ func TestE2EHardlinkOptIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !os.SameFile(wsInfo, cacheInfo) {
-		t.Fatal("hardlink mode must share the cache inode")
+	if os.SameFile(wsInfo, cacheInfo) {
+		t.Fatal("copy mode must not share the cache inode")
 	}
 	if wsInfo.Mode().Perm() != 0o644 {
-		t.Fatalf("hardlink workspace file mode = %o, want 0644", wsInfo.Mode().Perm())
+		t.Fatalf("copy workspace file mode = %o, want 0644", wsInfo.Mode().Perm())
 	}
 }
 
